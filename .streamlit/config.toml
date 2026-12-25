@@ -1,0 +1,66 @@
+[server]
+address = "127.0.0.1"
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+serverAddress = "localhost"
+
+[client]
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#1E3A5F"
+backgroundColor = "#F6F6F3"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1B1F24"
+linkColor = "#1E3A5F"
+linkUnderline = false
+borderColor = "#E6E4DE"
+codeBackgroundColor = "#FAFAF8"
+codeTextColor = "#1B1F24"
+dataframeBorderColor = "#E6E4DE"
+dataframeHeaderBackgroundColor = "#FAFAF8"
+dataframeHeaderTextColor = "#666B72"
+redColor = "#B42318"
+redBackgroundColor = "#FBEAE8"
+redTextColor = "#B42318"
+orangeColor = "#9A6210"
+orangeBackgroundColor = "#FBF1E0"
+orangeTextColor = "#9A6210"
+greenColor = "#2E7D5B"
+greenBackgroundColor = "#E7F2EC"
+greenTextColor = "#2E7D5B"
+blueColor = "#1E3A5F"
+blueBackgroundColor = "#EAEFF5"
+blueTextColor = "#1E3A5F"
+grayColor = "#666B72"
+grayBackgroundColor = "#F0EFEB"
+grayTextColor = "#666B72"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseFontSize = 14
+baseFontWeight = 400
+headingFontSizes = ["1.5rem", "1.25rem", "1.05rem", "0.95rem", "0.875rem", "0.8rem"]
+headingFontWeights = [600, 600, 600, 500, 500, 500]
+metricValueFontSize = "1.5rem"
+metricValueFontWeight = 600
+baseRadius = "8px"
+buttonRadius = "7px"
+paddingTop = "1.5rem"
+paddingBottom = "2.5rem"
+showSidebarBorder = true
+
+[theme.sidebar]
+backgroundColor = "#F1F0EC"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1B1F24"
+borderColor = "#E6E4DE"
+primaryColor = "#1E3A5F"
+linkColor = "#1E3A5F"
+codeBackgroundColor = "#FFFFFF"
+codeTextColor = "#1B1F24"
+paddingTop = "1rem"
+paddingBottom = "1.5rem"

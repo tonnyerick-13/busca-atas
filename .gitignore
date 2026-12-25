@@ -1,0 +1,36 @@
+# Ambiente virtual e cache Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Dados locais, bancos SQLite (incluindo arquivos temporários WAL/SHM/Journal) e cache
+cache/
+config/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Planilhas e documentos exportados localmente
+*.xlsx
+*.xls
+*.docx
+
+# Segredos, credenciais e variáveis de ambiente
+.env
+.env.*
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Arquivos temporários de sistema operacional e editores
+.DS_Store
+Thumbs.db
+*.log
+*.bak
+.vscode/
+.idea/

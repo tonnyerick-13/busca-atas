@@ -1,0 +1,31 @@
+{
+  "resultado": [
+    {
+      "codigoUasg": "987563",
+      "nomeUasg": "PREFEITURA MUNICIPAL DE FOZ DO IGUAÇU - PR",
+      "usoSisg": false,
+      "adesaoSiasg": true,
+      "siglaUf": "PR",
+      "codigoMunicipio": 75639,
+      "codigoMunicipioIbge": 4108304,
+      "nomeMunicipioIbge": "FOZ DO IGUAÇU",
+      "codigoUnidadePolo": 0,
+      "nomeUnidadePolo": null,
+      "codigoUnidadeEspelho": 0,
+      "nomeUnidadeEspelho": null,
+      "uasgCadastradora": false,
+      "cnpjCpfUasg": "0",
+      "codigoOrgao": 97924,
+      "cnpjCpfOrgao": "76206606000140",
+      "cnpjCpfOrgaoVinculado": "76416940000128",
+      "cnpjCpfOrgaoSuperior": "0",
+      "codigoSiorg": null,
+      "statusUasg": true,
+      "dataImplantacaoSidec": "2020-07-22T03:00:00.000+00:00",
+      "dataHoraMovimento": "2023-06-16T15:04:00"
+    }
+  ],
+  "totalRegistros": 1,
+  "totalPaginas": 1,
+  "paginasRestantes": 0
+}

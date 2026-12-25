@@ -1,0 +1,31 @@
+{
+  "resultado": [
+    {
+      "codigoUasg": "153167",
+      "nomeUasg": "COLEGIO PEDRO II/REITORIA",
+      "usoSisg": true,
+      "adesaoSiasg": true,
+      "siglaUf": "RJ",
+      "codigoMunicipio": 60011,
+      "codigoMunicipioIbge": 3304557,
+      "nomeMunicipioIbge": "RIO DE JANEIRO",
+      "codigoUnidadePolo": 0,
+      "nomeUnidadePolo": null,
+      "codigoUnidadeEspelho": 0,
+      "nomeUnidadeEspelho": null,
+      "uasgCadastradora": true,
+      "cnpjCpfUasg": "42414284000102",
+      "codigoOrgao": 26201,
+      "cnpjCpfOrgao": "42414284000102",
+      "cnpjCpfOrgaoVinculado": "00394445000101",
+      "cnpjCpfOrgaoSuperior": "00394411000109",
+      "codigoSiorg": "256",
+      "statusUasg": true,
+      "dataImplantacaoSidec": "2016-03-01T03:00:00.000+00:00",
+      "dataHoraMovimento": "2026-11-19T12:03:00"
+    }
+  ],
+  "totalRegistros": 1,
+  "totalPaginas": 1,
+  "paginasRestantes": 0
+}

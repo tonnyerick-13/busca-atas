@@ -1,0 +1,47 @@
+{
+  "resultado": [
+    {
+      "numeroAta": "00022/2025",
+      "unidadeGerenciadora": "153167",
+      "numeroItem": "00039",
+      "codigoPdm": "00309",
+      "descricaoItem": "ARMÁRIO AÇO, TIPO ROUPEIRO, MATERIAL CHAPA AÇO 26, ACABAMENTO SUPERFICIAL PINTURA ELETROSTATICA, COR CINZA, QUANTIDADE PORTAS 16 UN, TIPO FIXAÇÃO PORTAS FECHADURA, ALTURA 1,98 M, LARGURA 1,22 M, PROFUNDIDADE 0,40 M, APLICAÇÃO ROUPEIRO, CARACTERÍSTICAS ADICIONAIS COM TRATAMENTO ANTIFERRUGEM",
+      "fornecedor": " - ",
+      "quantidadeRegistrada": 1.0,
+      "saldoAdesoes": 12.0,
+      "saldoRemanejamentoEmpenho": 1.0,
+      "qtdLimiteAdesao": 12.0,
+      "qtdLimiteInformadoCompra": 12.0,
+      "aceitaAdesao": true,
+      "dataHoraInclusao": "2025-12-18T14:24:27",
+      "dataHoraAtualizacao": "2025-12-29T18:12:12",
+      "dataHoraExclusao": null,
+      "codigoUnidade": "153167",
+      "nomeUnidade": "COLEGIO PEDRO II",
+      "tipoUnidade": "GERENCIADORA"
+    },
+    {
+      "numeroAta": "00022/2025",
+      "unidadeGerenciadora": "153167",
+      "numeroItem": "00039",
+      "codigoPdm": "00309",
+      "descricaoItem": "ARMÁRIO AÇO, TIPO ROUPEIRO, MATERIAL CHAPA AÇO 26, ACABAMENTO SUPERFICIAL PINTURA ELETROSTATICA, COR CINZA, QUANTIDADE PORTAS 16 UN, TIPO FIXAÇÃO PORTAS FECHADURA, ALTURA 1,98 M, LARGURA 1,22 M, PROFUNDIDADE 0,40 M, APLICAÇÃO ROUPEIRO, CARACTERÍSTICAS ADICIONAIS COM TRATAMENTO ANTIFERRUGEM",
+      "fornecedor": " - ",
+      "quantidadeRegistrada": 8.0,
+      "saldoAdesoes": 12.0,
+      "saldoRemanejamentoEmpenho": 8.0,
+      "qtdLimiteAdesao": 12.0,
+      "qtdLimiteInformadoCompra": 12.0,
+      "aceitaAdesao": true,
+      "dataHoraInclusao": "2025-12-18T14:24:53",
+      "dataHoraAtualizacao": "2025-12-29T18:12:20",
+      "dataHoraExclusao": null,
+      "codigoUnidade": "155636",
+      "nomeUnidade": "COLEGIO PEDRO II - CAMPUS ENGENHO NOVO II",
+      "tipoUnidade": "PARTICIPANTE"
+    }
+  ],
+  "totalRegistros": 2,
+  "totalPaginas": 1,
+  "paginasRestantes": 0
+}

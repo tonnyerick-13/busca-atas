@@ -1,0 +1,27 @@
+{
+  "resultado": [
+    {
+      "numeroAta": "00059/2026",
+      "unidadeGerenciadora": "987563",
+      "numeroItem": "00003",
+      "codigoPdm": "00309",
+      "descricaoItem": "ARMÁRIO AÇO, TIPO ROUPEIRO, MATERIAL CHAPA AÇO 26, ACABAMENTO SUPERFICIAL PINTURA ELETROSTATICA, COR CINZA, QUANTIDADE PORTAS 16 UN, TIPO FIXAÇÃO PORTAS FECHADURA, ALTURA 1,98 M, LARGURA 1,22 M, PROFUNDIDADE 0,40 M, APLICAÇÃO ROUPEIRO, CARACTERÍSTICAS ADICIONAIS COM TRATAMENTO ANTIFERRUGEM",
+      "fornecedor": "31810636000122 - EMMA MOVEIS E TRANSPORTES LTDA",
+      "quantidadeRegistrada": 13.0,
+      "saldoAdesoes": 0.0,
+      "saldoRemanejamentoEmpenho": 13.0,
+      "qtdLimiteAdesao": 0.0,
+      "qtdLimiteInformadoCompra": 0.0,
+      "aceitaAdesao": false,
+      "dataHoraInclusao": "2026-05-27T12:51:49",
+      "dataHoraAtualizacao": "2026-05-29T11:57:20",
+      "dataHoraExclusao": null,
+      "codigoUnidade": "987563",
+      "nomeUnidade": "PREFEITURA MUNICIPAL DE FOZ DO IGUAÇU - PR",
+      "tipoUnidade": "GERENCIADORA"
+    }
+  ],
+  "totalRegistros": 1,
+  "totalPaginas": 1,
+  "paginasRestantes": 0
+}
