@@ -115,7 +115,7 @@ def _exibir_resumo_instalacao(
     else:
         print_fn(f"  1. Atualizar ambiente virtual isolado em: {venv_dir}")
     print_fn("  2. Instalar as bibliotecas gratuitas listadas em requirements.txt")
-    print_fn("     (requests, streamlit, pandas, openpyxl, pytest)")
+    print_fn("     (requests, streamlit, pandas, openpyxl, pypdf, python-docx, pytest)")
     print_fn("  3. Preparar a base local leve (municípios IBGE e catálogo PDM)")
     print_fn("     — se a API do governo estiver instável, o app abre mesmo assim.")
     print_fn("")

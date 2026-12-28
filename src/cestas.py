@@ -28,12 +28,57 @@ _CAMPOS_USUARIO_PRESERVADOS = (
     "status_acompanhamento",
     "observacoes_acompanhamento",
     "data_status_atualizado",
+    "especificacao_uasg",
+    "verificacao_tecnica_status",
+    "verificacao_tecnica_parecer",
+    "verificacao_tecnica_atualizada_em",
+    "link_sistema_origem",
 )
+STATUS_VERIFICACAO_TECNICA = [
+    "Não verificada",
+    "Atende",
+    "Ressalvas",
+    "Não atende",
+    "Conferir",
+]
+
+
+def item_reprovado_tecnicamente(item: dict[str, Any]) -> bool:
+    """Indica se o item foi marcado como 'Não atende' na conferência técnica."""
+    return str(item.get("verificacao_tecnica_status") or "").strip() == "Não atende"
+
+
+def separar_itens_aptos_e_reprovados(
+    itens: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Separa itens aptos dos reprovados ('Não atende') preservando a ordem original."""
+    aptos: list[dict[str, Any]] = []
+    reprovados: list[dict[str, Any]] = []
+    for item in itens:
+        if item_reprovado_tecnicamente(item):
+            reprovados.append(item)
+        else:
+            aptos.append(item)
+    return aptos, reprovados
 
 
 def diagnosticar_etapa_cesta(itens: list[dict[str, Any]]) -> dict[str, Any]:
-    """Calcula a etapa atual e a pendência principal da cesta a partir de seus itens."""
+    """Calcula a etapa atual (1 a 5) e a pendência principal da cesta a partir de seus itens."""
     total_itens = len(itens)
+    aptos, reprovados = separar_itens_aptos_e_reprovados(itens)
+    itens_aptos = len(aptos)
+    reprovados_tecnicos = len(reprovados)
+
+    verificados_tecnicos = 0
+    atende_ou_ressalvas = 0
+    for item in itens:
+        st_tec = str(item.get("verificacao_tecnica_status") or "Não verificada").strip()
+        if st_tec != "Não verificada":
+            verificados_tecnicos += 1
+        if st_tec in ("Atende", "Ressalvas"):
+            atende_ou_ressalvas += 1
+
+    pendentes_conferencia = 0
     sem_saldo = 0
     a_consultar = 0
     consultados = 0
@@ -42,7 +87,10 @@ def diagnosticar_etapa_cesta(itens: list[dict[str, Any]]) -> dict[str, Any]:
     empenhados = 0
     valor_estimado = 0.0
 
-    for item in itens:
+    for item in aptos:
+        st_tec = str(item.get("verificacao_tecnica_status") or "Não verificada").strip()
+        if st_tec in ("Não verificada", "Conferir"):
+            pendentes_conferencia += 1
         if item.get("saldo_api") is None:
             sem_saldo += 1
         st_item = str(item.get("status_acompanhamento") or "A consultar").strip()
@@ -73,33 +121,51 @@ def diagnosticar_etapa_cesta(itens: list[dict[str, Any]]) -> dict[str, Any]:
         etapa_rotulo = "Pesquisar"
         pendencia = "Vazia"
         concluida = False
+    elif itens_aptos == 0:
+        etapa = "conferir"
+        etapa_indice = 3
+        etapa_rotulo = "Conferir"
+        pendencia = f"{reprovados_tecnicos} não atende(m)"
+        concluida = False
     elif sem_saldo > 0:
         etapa = "cesta"
         etapa_indice = 2
-        etapa_rotulo = "Cesta"
+        etapa_rotulo = "Triagem"
         pendencia = f"{sem_saldo} sem saldo"
         concluida = False
     elif a_consultar > 0:
-        etapa = "contatar"
-        etapa_indice = 3
-        etapa_rotulo = "Contatar"
-        pendencia = f"{a_consultar} a consultar"
+        ja_iniciou_contato = (consultados + aceitos + recusados + empenhados) > 0
+        if pendentes_conferencia > 0 and not ja_iniciou_contato:
+            etapa = "conferir"
+            etapa_indice = 3
+            etapa_rotulo = "Conferir"
+            pendencia = f"{pendentes_conferencia} a conferir"
+        else:
+            etapa = "contatar"
+            etapa_indice = 4
+            etapa_rotulo = "Contatar"
+            pendencia = f"{a_consultar} a consultar"
         concluida = False
     elif consultados == 0:
         etapa = "acompanhar"
-        etapa_indice = 4
+        etapa_indice = 5
         etapa_rotulo = "Concluída"
         pendencia = "Pronta para arquivar"
         concluida = True
     else:
         etapa = "acompanhar"
-        etapa_indice = 4
+        etapa_indice = 5
         etapa_rotulo = "Acompanhar"
         pendencia = f"{consultados} aguardando"
         concluida = False
 
     return {
         "total_itens": total_itens,
+        "itens_aptos": itens_aptos,
+        "reprovados_tecnicos": reprovados_tecnicos,
+        "verificados_tecnicos": verificados_tecnicos,
+        "atende_ou_ressalvas": atende_ou_ressalvas,
+        "pendentes_conferencia": pendentes_conferencia,
         "sem_saldo": sem_saldo,
         "a_consultar": a_consultar,
         "consultados": consultados,
@@ -176,7 +242,18 @@ def _desserializar_item(item_json: str, *, data_referencia: date | None = None) 
     )
     item["observacoes_acompanhamento"] = str(item.get("observacoes_acompanhamento") or "")
     item["data_status_atualizado"] = str(item.get("data_status_atualizado") or "")
+    item["especificacao_uasg"] = str(item.get("especificacao_uasg") or "")
+    status_tec = str(item.get("verificacao_tecnica_status") or "").strip()
+    item["verificacao_tecnica_status"] = (
+        status_tec if status_tec in STATUS_VERIFICACAO_TECNICA else "Não verificada"
+    )
+    item["verificacao_tecnica_parecer"] = str(item.get("verificacao_tecnica_parecer") or "")
+    item["verificacao_tecnica_atualizada_em"] = str(item.get("verificacao_tecnica_atualizada_em") or "")
+    item["link_sistema_origem"] = str(item.get("link_sistema_origem") or "")
     return item
+
+
+_NAO_ALTERAR = object()
 
 
 class RepositorioCestas:
@@ -232,6 +309,118 @@ class RepositorioCestas:
                     FOREIGN KEY (cesta_id) REFERENCES cestas(id) ON DELETE CASCADE
                 )
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS preferencias_usuario (
+                    chave TEXT PRIMARY KEY,
+                    valor_json TEXT NOT NULL,
+                    atualizado_em TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cesta_item_conferencias (
+                    cesta_id INTEGER NOT NULL,
+                    chave_item TEXT NOT NULL,
+                    ata_trecho_json TEXT NOT NULL DEFAULT '',
+                    ata_pdf_nome TEXT NOT NULL DEFAULT '',
+                    ata_pdf_bytes BLOB,
+                    pacote_json TEXT NOT NULL DEFAULT '',
+                    docs_pncp_json TEXT NOT NULL DEFAULT '',
+                    atualizado_em TEXT NOT NULL,
+                    PRIMARY KEY (cesta_id, chave_item),
+                    FOREIGN KEY (cesta_id, chave_item)
+                        REFERENCES cesta_itens(cesta_id, chave_item)
+                        ON DELETE CASCADE
+                )
+                """
+            )
+            colunas_conf = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(cesta_item_conferencias)").fetchall()
+            }
+            if "docs_pncp_json" not in colunas_conf:
+                conn.execute(
+                    "ALTER TABLE cesta_item_conferencias ADD COLUMN docs_pncp_json TEXT NOT NULL DEFAULT ''"
+                )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cesta_item_anexos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cesta_id INTEGER NOT NULL,
+                    chave_item TEXT NOT NULL,
+                    id_arquivo TEXT NOT NULL,
+                    nome_exibicao TEXT NOT NULL,
+                    origem_zip TEXT NOT NULL DEFAULT '',
+                    extensao TEXT NOT NULL DEFAULT '',
+                    tamanho_bytes INTEGER NOT NULL DEFAULT 0,
+                    categoria TEXT NOT NULL DEFAULT 'proposta_catalogo',
+                    motivo_categoria TEXT NOT NULL DEFAULT '',
+                    suporta_extracao_texto INTEGER NOT NULL DEFAULT 1,
+                    aviso TEXT NOT NULL DEFAULT '',
+                    conteudo_bytes BLOB NOT NULL,
+                    adicionado_em TEXT NOT NULL,
+                    FOREIGN KEY (cesta_id, chave_item)
+                        REFERENCES cesta_itens(cesta_id, chave_item)
+                        ON DELETE CASCADE
+                )
+                """
+            )
+            conn.commit()
+
+    def obter_contexto_orgao(self) -> dict[str, Any]:
+        """Retorna UASG, UF e metadados do órgão salvos localmente entre acessos."""
+        with self._conectar() as conn:
+            row = conn.execute(
+                "SELECT valor_json FROM preferencias_usuario WHERE chave = ?",
+                ("contexto_orgao",),
+            ).fetchone()
+        if row is None:
+            return {"uasg": "", "uf": "", "orgao_info": None}
+        try:
+            dados = json.loads(row[0])
+        except ValueError:
+            return {"uasg": "", "uf": "", "orgao_info": None}
+        if not isinstance(dados, dict):
+            return {"uasg": "", "uf": "", "orgao_info": None}
+        org_info = dados.get("orgao_info")
+        return {
+            "uasg": "".join(ch for ch in str(dados.get("uasg") or "") if ch.isdigit()),
+            "uf": str(dados.get("uf") or "").strip().upper(),
+            "orgao_info": org_info if isinstance(org_info, dict) else None,
+        }
+
+    def salvar_contexto_orgao(
+        self,
+        *,
+        uasg: str,
+        uf: str,
+        orgao_info: dict[str, Any] | None = None,
+    ) -> None:
+        """Persiste UASG, UF e metadados do órgão do usuário para os próximos acessos."""
+        uasg_limpa = "".join(ch for ch in str(uasg or "") if ch.isdigit())
+        uf_limpa = str(uf or "").strip().upper()
+        info_limpa = dict(orgao_info) if isinstance(orgao_info, dict) else None
+        payload = json.dumps(
+            {
+                "uasg": uasg_limpa,
+                "uf": uf_limpa,
+                "orgao_info": info_limpa,
+            },
+            ensure_ascii=False,
+        )
+        agora = datetime.now().isoformat(timespec="seconds")
+        with self._conectar() as conn:
+            conn.execute(
+                """
+                INSERT INTO preferencias_usuario (chave, valor_json, atualizado_em)
+                VALUES (?, ?, ?)
+                ON CONFLICT(chave) DO UPDATE SET
+                    valor_json = excluded.valor_json,
+                    atualizado_em = excluded.atualizado_em
+                """,
+                ("contexto_orgao", payload, agora),
             )
             conn.commit()
 
@@ -634,6 +823,397 @@ class RepositorioCestas:
             cesta_id,
             {chave: {"status_acompanhamento": novo_status} for chave in chaves},
         )
+
+    def atualizar_verificacao_tecnica(
+        self,
+        cesta_id: int,
+        chave_item: str,
+        *,
+        especificacao_uasg: str | None = None,
+        status: str | None = None,
+        parecer: str | None = None,
+        link_sistema_origem: str | None = None,
+    ) -> bool:
+        """Salva especificação desejada, link do Compras.gov.br e resultado da conferência técnica."""
+        if status is not None:
+            status_limpo = str(status).strip()
+            if status_limpo not in STATUS_VERIFICACAO_TECNICA:
+                raise ValueError(f"Status técnico inválido: {status!r}")
+        else:
+            status_limpo = None
+
+        agora_iso = datetime.now().isoformat(timespec="seconds")
+        agora_br = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+        with self._conectar() as conn:
+            row = conn.execute(
+                "SELECT item_json FROM cesta_itens WHERE cesta_id = ? AND chave_item = ?",
+                (int(cesta_id), str(chave_item)),
+            ).fetchone()
+            if row is None:
+                return False
+            dados = json.loads(row[0])
+            mudou = False
+            mudou_conferencia = False
+
+            if especificacao_uasg is not None:
+                nova_esp = str(especificacao_uasg)
+                if str(dados.get("especificacao_uasg") or "") != nova_esp:
+                    dados["especificacao_uasg"] = nova_esp
+                    mudou = True
+
+            if status_limpo is not None:
+                if str(dados.get("verificacao_tecnica_status") or "Não verificada") != status_limpo:
+                    dados["verificacao_tecnica_status"] = status_limpo
+                    mudou = True
+                    mudou_conferencia = True
+
+            if parecer is not None:
+                novo_par = str(parecer)
+                if str(dados.get("verificacao_tecnica_parecer") or "") != novo_par:
+                    dados["verificacao_tecnica_parecer"] = novo_par
+                    mudou = True
+                    mudou_conferencia = True
+
+            if link_sistema_origem is not None:
+                novo_link = str(link_sistema_origem).strip()
+                if str(dados.get("link_sistema_origem") or "") != novo_link:
+                    dados["link_sistema_origem"] = novo_link
+                    mudou = True
+
+            if mudou_conferencia:
+                dados["verificacao_tecnica_atualizada_em"] = agora_br
+
+            if mudou:
+                conn.execute(
+                    "UPDATE cesta_itens SET item_json = ?, atualizado_em = ? WHERE cesta_id = ? AND chave_item = ?",
+                    (_serializar_item(dados), agora_iso, int(cesta_id), str(chave_item)),
+                )
+                conn.execute(
+                    "UPDATE cestas SET atualizada_em = ? WHERE id = ?",
+                    (agora_iso, int(cesta_id)),
+                )
+                conn.commit()
+            return mudou
+
+    def aplicar_especificacao_cesta(self, cesta_id: int, especificacao_uasg: str) -> int:
+        """Replica a especificação desejada pela UASG para todos os itens da cesta."""
+        nova_esp = str(especificacao_uasg or "")
+        agora_iso = datetime.now().isoformat(timespec="seconds")
+        alterados = 0
+        with self._conectar() as conn:
+            rows = conn.execute(
+                "SELECT chave_item, item_json FROM cesta_itens WHERE cesta_id = ?",
+                (int(cesta_id),),
+            ).fetchall()
+            for chave, payload in rows:
+                dados = json.loads(payload)
+                if str(dados.get("especificacao_uasg") or "") == nova_esp:
+                    continue
+                dados["especificacao_uasg"] = nova_esp
+                conn.execute(
+                    "UPDATE cesta_itens SET item_json = ?, atualizado_em = ? WHERE cesta_id = ? AND chave_item = ?",
+                    (_serializar_item(dados), agora_iso, int(cesta_id), chave),
+                )
+                alterados += 1
+            if alterados > 0:
+                conn.execute(
+                    "UPDATE cestas SET atualizada_em = ? WHERE id = ?",
+                    (agora_iso, int(cesta_id)),
+                )
+            conn.commit()
+        return alterados
+
+    def obter_conferencia_item(self, cesta_id: int, chave_item: str) -> dict[str, Any]:
+        """Carrega trecho salvo da Ata, documentos PNCP, pacote de comparação e anexos de um item."""
+        with self._conectar() as conn:
+            row_conf = conn.execute(
+                """
+                SELECT ata_trecho_json, ata_pdf_nome, ata_pdf_bytes, pacote_json, docs_pncp_json, atualizado_em
+                FROM cesta_item_conferencias
+                WHERE cesta_id = ? AND chave_item = ?
+                """,
+                (int(cesta_id), str(chave_item)),
+            ).fetchone()
+            rows_anexos = conn.execute(
+                """
+                SELECT id, id_arquivo, nome_exibicao, origem_zip, extensao, tamanho_bytes,
+                       categoria, motivo_categoria, suporta_extracao_texto, aviso,
+                       conteudo_bytes, adicionado_em
+                FROM cesta_item_anexos
+                WHERE cesta_id = ? AND chave_item = ?
+                ORDER BY id ASC
+                """,
+                (int(cesta_id), str(chave_item)),
+            ).fetchall()
+
+        ata_trecho: dict[str, Any] | None = None
+        ata_pdf_nome = ""
+        ata_pdf_bytes: bytes | None = None
+        pacote: dict[str, Any] | None = None
+        docs_pncp: dict[str, Any] | None = None
+        atualizado_em = ""
+
+        if row_conf is not None:
+            if row_conf[0]:
+                try:
+                    parsed_ata = json.loads(row_conf[0])
+                    if isinstance(parsed_ata, dict):
+                        ata_trecho = parsed_ata
+                except ValueError:
+                    ata_trecho = None
+            ata_pdf_nome = str(row_conf[1] or "")
+            ata_pdf_bytes = bytes(row_conf[2]) if row_conf[2] is not None else None
+            if row_conf[3]:
+                try:
+                    parsed_pac = json.loads(row_conf[3])
+                    if isinstance(parsed_pac, dict):
+                        pacote = parsed_pac
+                except ValueError:
+                    pacote = None
+            if row_conf[4]:
+                try:
+                    parsed_docs = json.loads(row_conf[4])
+                    if isinstance(parsed_docs, dict):
+                        docs_pncp = parsed_docs
+                except ValueError:
+                    docs_pncp = None
+            atualizado_em = str(row_conf[5] or "")
+
+        anexos: list[dict[str, Any]] = []
+        for r in rows_anexos:
+            anexos.append(
+                {
+                    "db_id": int(r[0]),
+                    "id_arquivo": str(r[1]),
+                    "nome_exibicao": str(r[2]),
+                    "origem_zip": str(r[3] or ""),
+                    "extensao": str(r[4] or ""),
+                    "tamanho_bytes": int(r[5] or 0),
+                    "categoria": str(r[6] or "proposta_catalogo"),
+                    "motivo_categoria": str(r[7] or ""),
+                    "suporta_extracao_texto": bool(r[8]),
+                    "aviso": str(r[9] or ""),
+                    "conteudo_bytes": bytes(r[10]),
+                    "adicionado_em": str(r[11] or ""),
+                }
+            )
+
+        return {
+            "ata_trecho": ata_trecho,
+            "ata_pdf_nome": ata_pdf_nome,
+            "ata_pdf_bytes": ata_pdf_bytes,
+            "pacote": pacote,
+            "docs_pncp": docs_pncp,
+            "anexos": anexos,
+            "atualizado_em": atualizado_em,
+        }
+
+    def salvar_conferencia_item(
+        self,
+        cesta_id: int,
+        chave_item: str,
+        *,
+        ata_trecho: Any = _NAO_ALTERAR,
+        ata_pdf_nome: Any = _NAO_ALTERAR,
+        ata_pdf_bytes: Any = _NAO_ALTERAR,
+        pacote: Any = _NAO_ALTERAR,
+        docs_pncp: Any = _NAO_ALTERAR,
+        novos_anexos: list[Any] | None = None,
+    ) -> None:
+        """Persiste trecho da Ata, documentos PNCP, pacote de comparação e mescla novos anexos."""
+        agora_iso = datetime.now().isoformat(timespec="seconds")
+        cid = int(cesta_id)
+        chave = str(chave_item)
+
+        with self._conectar() as conn:
+            existe_item = conn.execute(
+                "SELECT 1 FROM cesta_itens WHERE cesta_id = ? AND chave_item = ?",
+                (cid, chave),
+            ).fetchone()
+            if existe_item is None:
+                return
+
+            atual_row = conn.execute(
+                """
+                SELECT ata_trecho_json, ata_pdf_nome, ata_pdf_bytes, pacote_json, docs_pncp_json
+                FROM cesta_item_conferencias
+                WHERE cesta_id = ? AND chave_item = ?
+                """,
+                (cid, chave),
+            ).fetchone()
+
+            ata_trecho_json = str(atual_row[0]) if atual_row else ""
+            pdf_nome_final = str(atual_row[1]) if atual_row else ""
+            pdf_bytes_final = atual_row[2] if atual_row else None
+            pacote_json_final = str(atual_row[3]) if atual_row else ""
+            docs_pncp_json_final = str(atual_row[4]) if atual_row else ""
+
+            if ata_trecho is not _NAO_ALTERAR:
+                ata_trecho_json = (
+                    json.dumps(ata_trecho, ensure_ascii=False, default=str)
+                    if isinstance(ata_trecho, dict)
+                    else ""
+                )
+            if ata_pdf_nome is not _NAO_ALTERAR:
+                pdf_nome_final = str(ata_pdf_nome or "")
+            if ata_pdf_bytes is not _NAO_ALTERAR:
+                pdf_bytes_final = bytes(ata_pdf_bytes) if ata_pdf_bytes else None
+            if pacote is not _NAO_ALTERAR:
+                if isinstance(pacote, dict):
+                    pacote_limpo = {
+                        k: v for k, v in pacote.items() if k != "zip_bytes"
+                    }
+                    pacote_json_final = json.dumps(pacote_limpo, ensure_ascii=False, default=str)
+                else:
+                    pacote_json_final = ""
+            if docs_pncp is not _NAO_ALTERAR:
+                docs_pncp_json_final = (
+                    json.dumps(docs_pncp, ensure_ascii=False, default=str)
+                    if isinstance(docs_pncp, dict)
+                    else ""
+                )
+
+            if any(
+                x is not _NAO_ALTERAR
+                for x in (ata_trecho, ata_pdf_nome, ata_pdf_bytes, pacote, docs_pncp)
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO cesta_item_conferencias
+                        (cesta_id, chave_item, ata_trecho_json, ata_pdf_nome, ata_pdf_bytes, pacote_json, docs_pncp_json, atualizado_em)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cesta_id, chave_item) DO UPDATE SET
+                        ata_trecho_json = excluded.ata_trecho_json,
+                        ata_pdf_nome = excluded.ata_pdf_nome,
+                        ata_pdf_bytes = excluded.ata_pdf_bytes,
+                        pacote_json = excluded.pacote_json,
+                        docs_pncp_json = excluded.docs_pncp_json,
+                        atualizado_em = excluded.atualizado_em
+                    """,
+                    (
+                        cid,
+                        chave,
+                        ata_trecho_json,
+                        pdf_nome_final,
+                        pdf_bytes_final,
+                        pacote_json_final,
+                        docs_pncp_json_final,
+                        agora_iso,
+                    ),
+                )
+
+            if novos_anexos:
+                existentes_sig = {
+                    (str(r[0]), int(r[1]))
+                    for r in conn.execute(
+                        "SELECT nome_exibicao, tamanho_bytes FROM cesta_item_anexos WHERE cesta_id = ? AND chave_item = ?",
+                        (cid, chave),
+                    ).fetchall()
+                }
+                for arq in novos_anexos:
+                    if isinstance(arq, dict):
+                        nome_ex = str(arq.get("nome_exibicao") or "anexo")
+                        tam_b = int(arq.get("tamanho_bytes") or len(arq.get("conteudo_bytes") or b""))
+                        dados_b = bytes(arq.get("conteudo_bytes") or b"")
+                        id_arq = str(arq.get("id_arquivo") or nome_ex)
+                        origem_z = str(arq.get("origem_zip") or "")
+                        ext_a = str(arq.get("extensao") or "")
+                        cat_a = str(arq.get("categoria") or "proposta_catalogo")
+                        mot_a = str(arq.get("motivo_categoria") or "")
+                        sup_t = 1 if arq.get("suporta_extracao_texto", True) else 0
+                        av_a = str(arq.get("aviso") or "")
+                    else:
+                        nome_ex = str(getattr(arq, "nome_exibicao", "anexo"))
+                        dados_b = bytes(getattr(arq, "conteudo_bytes", b""))
+                        tam_b = int(getattr(arq, "tamanho_bytes", len(dados_b)))
+                        id_arq = str(getattr(arq, "id_arquivo", nome_ex))
+                        origem_z = str(getattr(arq, "origem_zip", ""))
+                        ext_a = str(getattr(arq, "extensao", ""))
+                        cat_a = str(getattr(arq, "categoria", "proposta_catalogo"))
+                        mot_a = str(getattr(arq, "motivo_categoria", ""))
+                        sup_t = 1 if getattr(arq, "suporta_extracao_texto", True) else 0
+                        av_a = str(getattr(arq, "aviso", ""))
+
+                    if not dados_b or (nome_ex, tam_b) in existentes_sig:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT INTO cesta_item_anexos (
+                            cesta_id, chave_item, id_arquivo, nome_exibicao, origem_zip,
+                            extensao, tamanho_bytes, categoria, motivo_categoria,
+                            suporta_extracao_texto, aviso, conteudo_bytes, adicionado_em
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            cid,
+                            chave,
+                            id_arq,
+                            nome_ex,
+                            origem_z,
+                            ext_a,
+                            tam_b,
+                            cat_a,
+                            mot_a,
+                            sup_t,
+                            av_a,
+                            dados_b,
+                            agora_iso,
+                        ),
+                    )
+                    existentes_sig.add((nome_ex, tam_b))
+
+            conn.execute(
+                "UPDATE cestas SET atualizada_em = ? WHERE id = ?",
+                (agora_iso, cid),
+            )
+            conn.commit()
+
+    def remover_anexo_item(self, cesta_id: int, chave_item: str, anexo_db_id: int) -> bool:
+        """Remove um anexo salvo individualmente da conferência técnica do item."""
+        agora_iso = datetime.now().isoformat(timespec="seconds")
+        with self._conectar() as conn:
+            cur = conn.execute(
+                "DELETE FROM cesta_item_anexos WHERE id = ? AND cesta_id = ? AND chave_item = ?",
+                (int(anexo_db_id), int(cesta_id), str(chave_item)),
+            )
+            removido = int(cur.rowcount or 0) > 0
+            if removido:
+                conn.execute(
+                    "UPDATE cestas SET atualizada_em = ? WHERE id = ?",
+                    (agora_iso, int(cesta_id)),
+                )
+            conn.commit()
+        return removido
+
+    def contar_anexos_por_item(self, cesta_id: int) -> dict[str, int]:
+        """Conta quantos anexos salvos cada item da cesta possui (sem ler os BLOBs)."""
+        with self._conectar() as conn:
+            rows = conn.execute(
+                """
+                SELECT chave_item, COUNT(*)
+                FROM cesta_item_anexos
+                WHERE cesta_id = ?
+                GROUP BY chave_item
+                """,
+                (int(cesta_id),),
+            ).fetchall()
+        return {str(r[0]): int(r[1]) for r in rows}
+
+    def listar_chaves_com_docs(self, cesta_id: int) -> set[str]:
+        """Retorna as chaves de itens com documentos PNCP ou trecho/PDF da Ata já salvos."""
+        with self._conectar() as conn:
+            rows = conn.execute(
+                """
+                SELECT chave_item
+                FROM cesta_item_conferencias
+                WHERE cesta_id = ?
+                  AND (docs_pncp_json != '' OR ata_trecho_json != '' OR ata_pdf_nome != '')
+                """,
+                (int(cesta_id),),
+            ).fetchall()
+        return {str(r[0]) for r in rows}
 
     def resumo_historico_fornecedores(self) -> list[dict[str, Any]]:
         """Agrega o histórico de respostas por fornecedor em todas as cestas salvas."""

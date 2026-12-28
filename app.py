@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import html
+import json
+import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -23,12 +26,36 @@ from src.catalogo_pdm import CatalogoPDM
 from src.cestas import (
     MOTIVOS_CANCELAMENTO_CESTA,
     STATUS_ACOMPANHAMENTO,
+    STATUS_VERIFICACAO_TECNICA,
     RepositorioCestas,
     diagnosticar_etapa_cesta,
+    item_reprovado_tecnicamente,
+    separar_itens_aptos_e_reprovados,
 )
 from src.contatos import LIMITE_CNPJ_WS, ConsultorContatos
+from src.equivalencia import (
+    ArquivoInspecionado,
+    carregar_regras_comparacao,
+    extrair_texto_pdf,
+    gerar_zip_pacote_equivalencia,
+    inspecionar_arquivos_enviados,
+    localizar_trecho_item_texto,
+    montar_pacote_equivalencia,
+    restaurar_regras_comparacao_padrao,
+    salvar_regras_comparacao,
+)
 from src.exportacao import gerar_excel, gerar_excel_cesta
 from src.geografia import UFS_BRASIL
+from src.ia_equivalencia import (
+    MODELO_GEMINI_PADRAO,
+    MODELOS_GEMINI_SUGERIDOS,
+    analisar_equivalencia_gemini,
+    carregar_config_ia,
+    listar_modelos_gemini,
+    mascarar_chave_api,
+    remover_chave_ia,
+    salvar_config_ia,
+)
 from src.modelos_email import (
     MARCADORES_DISPONIVEIS,
     agrupar_itens_para_email,
@@ -38,6 +65,7 @@ from src.modelos_email import (
     restaurar_modelos_padrao,
     salvar_modelos,
 )
+from src.parecer_docx import gerar_docx_parecer
 from src.regras import (
     FiltrosBusca,
     PesosRanking,
@@ -56,6 +84,23 @@ from src.regras import (
     url_https_segura,
     validar_filtros_minimos,
 )
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def _gerar_docx_parecer_cache(parecer_md: str, metadados_json: str) -> bytes:
+    """Gera e cacheia o parecer técnico formatado em Word (.docx)."""
+    try:
+        metadados = json.loads(metadados_json) if metadados_json else {}
+    except ValueError:
+        metadados = {}
+    if not isinstance(metadados, dict):
+        metadados = {}
+    return gerar_docx_parecer(parecer_md, metadados=metadados)
+
+
+def _cb_restaurar_regras_comparacao(widget_key: str) -> None:
+    """Restaura regras padrão antes de instanciar o text_area na próxima execução."""
+    st.session_state[widget_key] = restaurar_regras_comparacao_padrao()
+
 
 OPCOES_ORDENACAO = {
     "Melhor oportunidade (pontuação)": "oportunidade_desc",
@@ -84,12 +129,14 @@ COLUNAS_ENXUTAS_PESQUISA = [
 
 COLUNAS_ENXUTAS_CESTA = [
     "Situação",
+    "Conferência",
     "Oportunidade",
     "Proximidade",
     "Ata",
     "Item",
     "Descrição",
     "Valor unit. (R$)",
+    "Qtd. desejada",
     "Saldo adesão (API)",
     "Máx. seu órgão (50%)",
     "Fim vigência",
@@ -111,9 +158,10 @@ CRITERIOS_PADRAO = list(CRITERIOS_PESQUISA)
 
 ETAPAS_FLUXO = [
     ("pesquisar", "Pesquisar", 1, ":material/search:"),
-    ("cesta", "Cesta", 2, ":material/shopping_basket:"),
-    ("contatar", "Contatar", 3, ":material/mail:"),
-    ("acompanhar", "Acompanhar", 4, ":material/bar_chart:"),
+    ("cesta", "Triagem", 2, ":material/shopping_basket:"),
+    ("conferir", "Conferir", 3, ":material/fact_check:"),
+    ("contatar", "Contatar", 4, ":material/mail:"),
+    ("acompanhar", "Acompanhar", 5, ":material/bar_chart:"),
 ]
 
 OPCAO_TIPO_CATMAT = "Por código CATMAT"
@@ -346,7 +394,7 @@ def _html_progresso_cesta_sidebar(resumo: dict[str, Any]) -> str:
     idx_atual = int(resumo.get("etapa_indice") or 1)
     concluida = bool(resumo.get("concluida"))
     barras: list[str] = []
-    for passo in range(1, 5):
+    for passo in range(1, 6):
         if concluida or passo < idx_atual:
             cor = "#1E3A5F"
         elif passo == idx_atual:
@@ -354,7 +402,7 @@ def _html_progresso_cesta_sidebar(resumo: dict[str, Any]) -> str:
         else:
             cor = "#D5D3CC"
         barras.append(
-            f'<span style="width:10px;height:3px;border-radius:2px;background:{cor};display:inline-block;"></span>'
+            f'<span style="width:8px;height:3px;border-radius:2px;background:{cor};display:inline-block;"></span>'
         )
     if concluida:
         texto_html = '<span style="font-size:11px;color:#2E7D5B;font-weight:500;">Concluída</span>'
@@ -520,13 +568,25 @@ def _renderizar_funil_acompanhar(
 
 def _cor_badge_tabela(texto: str) -> str:
     t = str(texto or "").strip().lower()
-    if any(k in t for k in ("vencida", "sem saldo", "divergência", "divergencia", "acima", "recusou")):
+    if any(
+        k in t
+        for k in (
+            "não atende",
+            "nao atende",
+            "vencida",
+            "sem saldo",
+            "divergência",
+            "divergencia",
+            "acima",
+            "recusou",
+        )
+    ):
         return "#B42318"
-    if any(k in t for k in ("menos de 15", "baixo", "atenção", "atencao")):
+    if any(k in t for k in ("menos de 15", "baixo", "atenção", "atencao", "ressalvas")):
         return "#9A6210"
-    if any(k in t for k in ("vigente", "aceitou", "empenhado", "ok")):
+    if any(k in t for k in ("vigente", "aceitou", "empenhado", "ok", "atende")):
         return "#2E7D5B"
-    if any(k in t for k in ("iniciar", "futura", "consultado")):
+    if any(k in t for k in ("iniciar", "futura", "consultado", "conferir")):
         return "#1E3A5F"
     return "#666B72"
 
@@ -706,6 +766,13 @@ def montar_dataframe_exibicao(
         if incluir_situacao:
             sit_str = str(item.get("situacao_vigencia") or "Vigente").strip()
             linha["Situação"] = [sit_str] if sit_str else []
+        if contexto == "cesta" or not modo_enxuto:
+            st_tec_str = str(item.get("verificacao_tecnica_status") or "Não verificada").strip()
+            linha["Conferência"] = [st_tec_str] if st_tec_str else ["Não verificada"]
+            try:
+                linha["Qtd. desejada"] = max(1, int(round(float(item.get("quantidade_desejada") or 1.0))))
+            except (TypeError, ValueError):
+                linha["Qtd. desejada"] = 1
         linha.update(
             {
                 "Oportunidade": oportunidade_num,
@@ -799,6 +866,10 @@ def _renderizar_tabela_selecionavel(
     }
     if "Situação" in df.columns:
         config["Situação"] = _montar_multiselect_column(df, "Situação", "Situação")
+    if "Conferência" in df.columns:
+        config["Conferência"] = _montar_multiselect_column(df, "Conferência", "Conferência")
+    if "Qtd. desejada" in df.columns:
+        config["Qtd. desejada"] = st.column_config.NumberColumn("Qtd. desejada", format="%d")
     if "Alertas" in df.columns:
         config["Alertas"] = _montar_multiselect_column(df, "Alertas", "Alertas", width="medium")
     if incluir_dias_iniciar:
@@ -815,23 +886,33 @@ def _renderizar_tabela_selecionavel(
     )
 
 
-def _resolver_uasg_carona(uasg_digitada: str, cache: CacheSQLite) -> None:
-    """Consulta UASG do órgão carona (com cache) somente quando o valor mudar."""
-    limpa = "".join(ch for ch in uasg_digitada if ch.isdigit())
+def _resolver_uasg_carona(
+    uasg_digitada: str,
+    cache: CacheSQLite,
+    *,
+    sincronizar_dialogo: bool = False,
+) -> str:
+    """Consulta UASG do órgão carona (com cache) e preenche automaticamente a UF."""
+    limpa = "".join(ch for ch in str(uasg_digitada or "") if ch.isdigit())
     ultima = st.session_state.get("uasg_carona_consultada", "")
     if limpa == ultima:
-        return
+        info_cache = st.session_state.get("orgao_carona_info")
+        if isinstance(info_cache, dict):
+            uf_c = str(info_cache.get("siglaUf") or "").strip().upper()
+            if uf_c in UFS_BRASIL:
+                return uf_c
+        return ""
 
     st.session_state["uasg_carona_consultada"] = limpa
     st.session_state["orgao_carona_info"] = None
     st.session_state["orgao_carona_erro"] = None
 
     if not limpa:
-        return
+        return ""
 
     if len(limpa) < 5:
         st.session_state["orgao_carona_erro"] = "Informe um código UASG com 5 ou 6 dígitos."
-        return
+        return ""
 
     cliente = ApiClient(cache=cache, timeout=15, tentativas=2, espera_base=1.0)
     info, erro = cliente.consultar_uasg(limpa, usar_cache=True)
@@ -839,30 +920,94 @@ def _resolver_uasg_carona(uasg_digitada: str, cache: CacheSQLite) -> None:
         st.session_state["orgao_carona_erro"] = (
             f"Não foi possível consultar sua UASG agora ({erro}). Selecione sua UF manualmente."
         )
-        return
+        return ""
     if not info:
         st.session_state["orgao_carona_erro"] = f"UASG {limpa} não encontrada. Selecione sua UF manualmente."
-        return
+        return ""
 
     st.session_state["orgao_carona_info"] = info
     uf_detectada = str(info.get("siglaUf") or "").strip().upper()
     if uf_detectada in UFS_BRASIL:
         st.session_state["uf_carona_select"] = uf_detectada
+        if sincronizar_dialogo:
+            st.session_state["dlg_select_uf_orgao"] = uf_detectada
+        return uf_detectada
+    return ""
+
+
+def _carregar_contexto_orgao_salvo(repo_cestas: RepositorioCestas, cache: CacheSQLite) -> None:
+    """Carrega UASG e UF salvos no banco local uma vez por sessão, sem sobrescrever pré-definições."""
+    if st.session_state.get("_contexto_orgao_carregado"):
+        return
+    st.session_state["_contexto_orgao_carregado"] = True
+
+    salvo = repo_cestas.obter_contexto_orgao()
+    uasg_salva = str(salvo.get("uasg") or "").strip()
+    uf_salva = str(salvo.get("uf") or "").strip().upper()
+    info_salva = salvo.get("orgao_info")
+
+    if not st.session_state.get("orgao_uasg_salva") and uasg_salva:
+        st.session_state["orgao_uasg_salva"] = uasg_salva
+    if not st.session_state.get("uf_carona_select") and uf_salva in UFS_BRASIL:
+        st.session_state["uf_carona_select"] = uf_salva
+    if not st.session_state.get("orgao_carona_info") and isinstance(info_salva, dict):
+        st.session_state["orgao_carona_info"] = info_salva
+        if uasg_salva:
+            st.session_state["uasg_carona_consultada"] = uasg_salva
+
+    # Se havia UASG salva sem UF ou sem metadados do órgão, completa automaticamente
+    if uasg_salva and (
+        not st.session_state.get("uf_carona_select")
+        or not isinstance(st.session_state.get("orgao_carona_info"), dict)
+    ):
+        uf_det = _resolver_uasg_carona(uasg_salva, cache)
+        uf_ef = str(st.session_state.get("uf_carona_select") or uf_det or "")
+        if uf_ef or isinstance(st.session_state.get("orgao_carona_info"), dict):
+            repo_cestas.salvar_contexto_orgao(
+                uasg=uasg_salva,
+                uf=uf_ef,
+                orgao_info=st.session_state.get("orgao_carona_info"),
+            )
+
+    if st.session_state.get("uf_carona_select") or st.session_state.get("orgao_uasg_salva"):
+        st.session_state["orgao_onboarding_mostrado"] = True
 
 
 # ------------------------------------------------------------------
 # Diálogos nativos (@st.dialog)
 # ------------------------------------------------------------------
 @st.dialog("Seu órgão (carona)", icon=":material/account_balance:")
-def _dialog_orgao(cache: CacheSQLite) -> None:
-    st.caption("Usado para conferir esfera, calcular proximidade e preencher os rascunhos de e-mail.")
-    uasg_val = st.text_input(
-        "Código UASG (opcional)",
-        value=str(st.session_state.get("orgao_uasg_salva") or ""),
-        placeholder="Ex.: 153079",
-        key="dlg_input_uasg",
+def _dialog_orgao(cache: CacheSQLite, repo_cestas: RepositorioCestas) -> None:
+    st.caption(
+        "Fica salvo neste computador para os próximos acessos. Ao informar a UASG, "
+        "a UF é preenchida automaticamente."
     )
-    _resolver_uasg_carona(uasg_val, cache)
+    if "dlg_input_uasg" not in st.session_state:
+        st.session_state["dlg_input_uasg"] = str(st.session_state.get("orgao_uasg_salva") or "")
+    if "dlg_select_uf_orgao" not in st.session_state:
+        uf_init = str(st.session_state.get("uf_carona_select") or "")
+        st.session_state["dlg_select_uf_orgao"] = uf_init if uf_init in UFS_BRASIL else ""
+
+    col_uasg, col_btn_u = st.columns([3, 1], vertical_alignment="bottom")
+    with col_uasg:
+        uasg_val = st.text_input(
+            "Código UASG (opcional)",
+            placeholder="Ex.: 153079",
+            key="dlg_input_uasg",
+        )
+    with col_btn_u:
+        clicar_buscar_uasg = st.button(
+            "Buscar UF",
+            icon=":material/search:",
+            width="stretch",
+            key="dlg_btn_buscar_uasg",
+            help="Consulta a UASG e preenche a UF automaticamente.",
+        )
+
+    if clicar_buscar_uasg:
+        st.session_state["uasg_carona_consultada"] = ""
+
+    uf_auto = _resolver_uasg_carona(uasg_val, cache, sincronizar_dialogo=True)
 
     orgao_info = st.session_state.get("orgao_carona_info")
     orgao_erro = st.session_state.get("orgao_carona_erro")
@@ -874,12 +1019,9 @@ def _dialog_orgao(cache: CacheSQLite) -> None:
     elif orgao_erro:
         st.warning(orgao_erro, icon=":material/warning:")
 
-    uf_atual = str(st.session_state.get("uf_carona_select") or "")
-    idx_uf = ([""] + UFS_BRASIL).index(uf_atual) if uf_atual in UFS_BRASIL else 0
     uf_escolhida = st.selectbox(
         "UF (preenchida pela UASG, editável)",
         options=[""] + UFS_BRASIL,
-        index=idx_uf,
         format_func=lambda x: "Selecione..." if x == "" else x,
         key="dlg_select_uf_orgao",
     )
@@ -888,13 +1030,32 @@ def _dialog_orgao(cache: CacheSQLite) -> None:
     with c_pular:
         if st.button("Pular por agora", width="stretch", key="dlg_btn_pular_orgao"):
             st.session_state["orgao_onboarding_mostrado"] = True
+            st.session_state.pop("dlg_input_uasg", None)
+            st.session_state.pop("dlg_select_uf_orgao", None)
             st.rerun()
     with c_salvar:
         if st.button("Salvar", type="primary", width="stretch", key="dlg_btn_salvar_orgao"):
-            st.session_state["orgao_uasg_salva"] = "".join(ch for ch in uasg_val if ch.isdigit())
-            st.session_state["uf_carona_select"] = uf_escolhida
+            uasg_limpa = "".join(ch for ch in uasg_val if ch.isdigit())
+            uf_final = uf_escolhida or uf_auto
+            if not uf_final and isinstance(orgao_info, dict):
+                uf_info = str(orgao_info.get("siglaUf") or "").strip().upper()
+                if uf_info in UFS_BRASIL:
+                    uf_final = uf_info
+            st.session_state["orgao_uasg_salva"] = uasg_limpa
+            st.session_state["uf_carona_select"] = uf_final
             st.session_state["orgao_onboarding_mostrado"] = True
-            st.toast("Dados do órgão atualizados.")
+            info_persistir = orgao_info if (uasg_limpa and isinstance(orgao_info, dict)) else None
+            if not uasg_limpa:
+                st.session_state["orgao_carona_info"] = None
+                st.session_state["uasg_carona_consultada"] = ""
+            repo_cestas.salvar_contexto_orgao(
+                uasg=uasg_limpa,
+                uf=uf_final,
+                orgao_info=info_persistir,
+            )
+            st.session_state.pop("dlg_input_uasg", None)
+            st.session_state.pop("dlg_select_uf_orgao", None)
+            st.toast("Dados do órgão salvos para os próximos acessos.")
             st.rerun()
 
 
@@ -1283,6 +1444,12 @@ def _dialog_gerenciar_cestas(
             st.rerun()
 
 
+def _sincronizar_ignorar_cache_dlg() -> None:
+    st.session_state["cfg_ignorar_cache"] = bool(
+        st.session_state.get("dlg_chk_ignorar_cache", False)
+    )
+
+
 @st.dialog("Configurações", icon=":material/settings:")
 def _dialog_configuracoes(catalogo_pdm: CatalogoPDM, cache: CacheSQLite) -> None:
     st.markdown("**Pesos do ranking de oportunidade**")
@@ -1369,8 +1536,146 @@ def _dialog_configuracoes(catalogo_pdm: CatalogoPDM, cache: CacheSQLite) -> None
 
     st.toggle(
         "Ignorar cache na próxima busca",
-        key="cfg_ignorar_cache",
+        value=bool(st.session_state.get("cfg_ignorar_cache", False)),
+        key="dlg_chk_ignorar_cache",
+        on_change=_sincronizar_ignorar_cache_dlg,
     )
+
+    st.divider(gap="small")
+    st.markdown("**IA para conferência técnica (opcional — Gemini)**")
+    cfg_ia = carregar_config_ia()
+    if cfg_ia["api_key"]:
+        sufixo_orig = " · variável de ambiente" if cfg_ia["origem_chave"] == "ambiente" else ""
+        st.badge(
+            f"Chave ativa ({mascarar_chave_api(cfg_ia['api_key'])}{sufixo_orig})",
+            icon=":material/check:",
+            color="green",
+        )
+    else:
+        st.badge(
+            "Sem chave · modo assistido gratuito",
+            icon=":material/info:",
+            color="gray",
+        )
+
+    st.caption(
+        "Opcional e gratuita dentro da cota diária do "
+        "[Google AI Studio](https://aistudio.google.com/apikey). "
+        "A chave fica salva apenas neste computador (`config/ia_config.json`, fora do GitHub). "
+        "Recomenda-se enviar apenas propostas e catálogos públicos."
+    )
+
+    if st.session_state.get("dlg_msg_ia_ok"):
+        st.success(st.session_state.pop("dlg_msg_ia_ok"), icon=":material/check_circle:")
+    if st.session_state.get("dlg_msg_ia_err"):
+        st.error(st.session_state.pop("dlg_msg_ia_err"), icon=":material/error:")
+
+    ia_key_ver = int(st.session_state.get("dlg_ia_key_ver", 0))
+    widget_key_ia = (
+        "dlg_input_gemini_key"
+        if ia_key_ver == 0
+        else f"dlg_input_gemini_key_v{ia_key_ver}"
+    )
+    chave_digitada = st.text_input(
+        "Chave da API Gemini (Google AI Studio)",
+        type="password",
+        placeholder="Cole sua chave gratuita aqui...",
+        key=widget_key_ia,
+    )
+
+    opcoes_modelos: list[str] = []
+    for mod in (
+        list(cfg_ia.get("modelos_disponiveis") or [])
+        + list(MODELOS_GEMINI_SUGERIDOS)
+        + [cfg_ia.get("modelo") or MODELO_GEMINI_PADRAO]
+    ):
+        mod_limpo = str(mod or "").strip()
+        if mod_limpo and mod_limpo not in opcoes_modelos:
+            opcoes_modelos.append(mod_limpo)
+    modelo_atual_cfg = str(cfg_ia.get("modelo") or MODELO_GEMINI_PADRAO)
+    idx_mod = opcoes_modelos.index(modelo_atual_cfg) if modelo_atual_cfg in opcoes_modelos else 0
+    modelo_escolhido = st.selectbox(
+        "Modelo Gemini",
+        options=opcoes_modelos,
+        index=idx_mod,
+        key="dlg_select_gemini_modelo",
+    )
+
+    with st.container(horizontal=True):
+        if st.button(
+            "Salvar chave IA",
+            type="primary",
+            icon=":material/save:",
+            key="dlg_btn_salvar_ia",
+        ):
+            chave_nova = str(chave_digitada or "").strip()
+            chave_final = chave_nova or str(cfg_ia.get("api_key") or "").strip()
+            if not chave_final:
+                st.session_state["dlg_msg_ia_err"] = "Cole uma chave da API Gemini antes de salvar."
+                st.rerun(scope="fragment")
+            try:
+                salvar_config_ia(
+                    api_key=chave_final,
+                    modelo=modelo_escolhido,
+                    modelos_disponiveis=cfg_ia.get("modelos_disponiveis") or [],
+                )
+                if chave_nova:
+                    st.session_state["dlg_ia_key_ver"] = ia_key_ver + 1
+                    st.session_state["dlg_msg_ia_ok"] = (
+                        f"Chave salva com segurança ({mascarar_chave_api(chave_final)}) "
+                        f"usando o modelo **{modelo_escolhido}**."
+                    )
+                else:
+                    st.session_state["dlg_msg_ia_ok"] = (
+                        f"Modelo padrão atualizado para **{modelo_escolhido}**."
+                    )
+            except ValueError as exc:
+                st.session_state["dlg_msg_ia_err"] = str(exc)
+            st.rerun(scope="fragment")
+
+        if st.button(
+            "Testar chave",
+            icon=":material/verified:",
+            key="dlg_btn_testar_ia",
+        ):
+            chave_teste = str(chave_digitada or "").strip() or str(cfg_ia.get("api_key") or "").strip()
+            if not chave_teste:
+                st.session_state["dlg_msg_ia_err"] = "Informe ou salve uma chave da API Gemini para testar."
+                st.rerun(scope="fragment")
+            with st.spinner("Testando chave e consultando modelos disponíveis..."):
+                modelos_ret, err_teste = listar_modelos_gemini(chave_teste)
+            if err_teste:
+                st.session_state["dlg_msg_ia_err"] = err_teste
+            else:
+                modelo_salvar = (
+                    modelo_escolhido
+                    if modelo_escolhido in modelos_ret
+                    else (MODELO_GEMINI_PADRAO if MODELO_GEMINI_PADRAO in modelos_ret else modelos_ret[0])
+                )
+                if str(chave_digitada or "").strip() or cfg_ia["origem_chave"] == "arquivo":
+                    salvar_config_ia(
+                        api_key=chave_teste,
+                        modelo=modelo_salvar,
+                        modelos_disponiveis=modelos_ret,
+                    )
+                    if str(chave_digitada or "").strip():
+                        st.session_state["dlg_ia_key_ver"] = ia_key_ver + 1
+                st.session_state["dlg_msg_ia_ok"] = (
+                    f"Chave válida! **{len(modelos_ret)}** modelo(s) disponível(is). "
+                    f"Modelo selecionado: **{modelo_salvar}**."
+                )
+            st.rerun(scope="fragment")
+
+        if st.button(
+            "Remover chave",
+            icon=":material/delete:",
+            disabled=(cfg_ia["origem_chave"] != "arquivo"),
+            key="dlg_btn_remover_ia",
+        ):
+            remover_chave_ia()
+            st.session_state["dlg_ia_key_ver"] = ia_key_ver + 1
+            st.session_state["dlg_msg_ia_ok"] = "Chave local removida. O modo assistido gratuito continua ativo."
+            st.rerun(scope="fragment")
 
 
 @st.dialog("Modelo de e-mail", icon=":material/edit:", width="large")
@@ -1483,9 +1788,15 @@ def _renderizar_barra_contexto_cesta(
                     badge_sit = " :gray-badge[Cancelada · somente consulta]"
                 else:
                     badge_sit = " :green-badge[Concluída · somente consulta]"
+            resumo_itens_txt = (
+                f"{resumo_ativa['itens_aptos']} item(ns) apto(s) "
+                f"({resumo_ativa['reprovados_tecnicos']} não atende)"
+                if resumo_ativa["reprovados_tecnicos"] > 0
+                else f"{resumo_ativa['total_itens']} item(ns)"
+            )
             st.markdown(
                 f":material/shopping_basket: **{cesta_ativa['nome']}** · "
-                f"{resumo_ativa['total_itens']} item(ns) · {valor_txt}{badge_sit}"
+                f"{resumo_itens_txt} · {valor_txt}{badge_sit}"
             )
         with c_acao:
             with st.container(horizontal=True, horizontal_alignment="right"):
@@ -1704,7 +2015,7 @@ def _renderizar_tela_pesquisar(
     ch1, ch2 = st.columns([3, 1], vertical_alignment="bottom")
     with ch1:
         _renderizar_cabecalho_etapa(
-            "ETAPA 1 DE 4",
+            "ETAPA 1 DE 5",
             "Pesquisar atas",
             "Encontre itens vigentes com saldo e adesão permitida." if resultado_busca is None else None,
             key_suffix="pesq",
@@ -1966,9 +2277,9 @@ def _renderizar_tela_pesquisar(
             )
         with d3:
             st.caption("PRÓXIMO PASSO")
-            st.markdown("**Marque e envie à cesta**")
+            st.markdown("**Marque e envie para Triagem**")
             st.caption(
-                "Na etapa Cesta você confirma o saldo real (API) e acessa os PDFs oficiais do PNCP."
+                "Em Triagem você define quantidades e confirma o saldo (API); em Conferir analisa os PDFs oficiais."
             )
         return
 
@@ -2016,18 +2327,30 @@ def _renderizar_tela_pesquisar(
     qtd_pendentes = sum(1 for item in resultado_busca.itens_avaliados if item_precisa_reconsulta(item))
     if qtd_pendentes > 0:
         c_p1, c_p2 = st.columns([3, 1], vertical_alignment="center")
+        somente_busca_rapida = bool(resultado_busca.modo_busca_rapida) and not bool(resultado_busca.erros)
         with c_p1:
-            if resultado_busca.modo_busca_rapida:
+            if somente_busca_rapida:
                 st.caption(
                     f":material/info: **Busca rápida:** {qtd_pendentes} item(ns) sem saldo consultado. "
-                    "Envie os escolhidos para **Cesta** para consultar o saldo."
+                    "Envie os escolhidos para **Triagem** para consultar o saldo apenas dos selecionados."
                 )
         with c_p2:
+            rotulo_reconsulta = (
+                f"Consultar saldo aqui ({qtd_pendentes})"
+                if somente_busca_rapida
+                else f"Tentar novamente ({qtd_pendentes})"
+            )
+            help_reconsulta = (
+                "Consulta o saldo de todos os resultados agora (mais lento do que consultar só os enviados para Triagem)."
+                if somente_busca_rapida
+                else "Reconsulta apenas os itens que falharam ou estão sem saldo."
+            )
             if st.button(
-                f"Tentar novamente ({qtd_pendentes})",
+                rotulo_reconsulta,
                 icon=":material/refresh:",
                 width="stretch",
                 key="btn_retry_pesq",
+                help=help_reconsulta,
             ):
                 barra_r = st.progress(0.0, text="Reconsultando itens pendentes...")
                 novo_res, resumo_r = reconsultar_itens(
@@ -2236,13 +2559,107 @@ def _renderizar_tela_pesquisar(
     if cesta_ativa is not None:
         _renderizar_barra_navegacao_rodape(
             etapa_avancar="cesta",
-            label_avancar=f"Ir para Cesta ({total_cesta})",
+            label_avancar=f"Ir para Triagem ({total_cesta})",
             key_prefix="nav_pesq",
         )
 
 
+def _consultar_documentos_pncp_item(
+    cliente_docs: ApiClient,
+    item: dict[str, Any],
+    *,
+    repo_cestas: RepositorioCestas,
+    cesta_id: int,
+    arquivada: bool,
+) -> dict[str, Any]:
+    """Consulta anexos da ata/edital, detalhes do item e linkSistemaOrigem (Compras.gov.br)."""
+    erros_item: list[str] = []
+    arquivos_ata: list[dict[str, str]] = []
+    arquivos_compra: list[dict[str, str]] = []
+    detalhe_item: dict[str, Any] | None = None
+    compra_meta: dict[str, Any] | None = None
+
+    dados_ata = extrair_dados_pncp_ata(item.get("codigo_pncp_ata"))
+    if dados_ata:
+        cnpj_a, seq_c, ano_a, seq_a = dados_ata
+        arqs_a, err_a = cliente_docs.consultar_pncp_arquivos_ata(
+            cnpj_a, ano_a, seq_c, seq_a
+        )
+        if err_a:
+            erros_item.append(err_a)
+        elif arqs_a:
+            arquivos_ata = arqs_a
+
+    dados_compra = extrair_cnpj_pncp_compra(item.get("codigo_pncp_compra"))
+    if dados_compra:
+        cnpj_c, seq_c_int, ano_c = dados_compra
+        arqs_c, err_c = cliente_docs.consultar_pncp_arquivos_compra(
+            cnpj_c, ano_c, seq_c_int
+        )
+        if err_c:
+            erros_item.append(err_c)
+        elif arqs_c:
+            arquivos_compra = arqs_c
+
+        meta_c, err_m = cliente_docs.consultar_pncp_compra(cnpj_c, ano_c, seq_c_int)
+        if err_m:
+            erros_item.append(err_m)
+        elif isinstance(meta_c, dict):
+            compra_meta = meta_c
+            link_orig = url_https_segura(meta_c.get("link_sistema_origem"))
+            if link_orig and not arquivada:
+                repo_cestas.atualizar_verificacao_tecnica(
+                    cesta_id,
+                    _chave_item_ui(item),
+                    link_sistema_origem=link_orig,
+                )
+
+        num_item_limpo = normalizar_numero_item(item.get("item"))
+        if num_item_limpo.isdigit():
+            det, err_d = cliente_docs.consultar_pncp_item_detalhe(
+                cnpj_c, ano_c, seq_c_int, int(num_item_limpo)
+            )
+            if err_d:
+                erros_item.append(err_d)
+            else:
+                detalhe_item = det
+
+    resultado_docs = {
+        "arquivos_ata": arquivos_ata,
+        "arquivos_compra": arquivos_compra,
+        "detalhe_item": detalhe_item,
+        "compra_meta": compra_meta,
+        "erros": erros_item,
+    }
+    if not arquivada:
+        repo_cestas.salvar_conferencia_item(
+            cesta_id,
+            _chave_item_ui(item),
+            docs_pncp=resultado_docs,
+        )
+    return resultado_docs
+
+
+def _badge_verificacao_tecnica(status_tec: str) -> str:
+    mapa = {
+        "Atende": ":green-badge[Atende]",
+        "Ressalvas": ":orange-badge[Ressalvas]",
+        "Não atende": ":red-badge[Não atende]",
+        "Conferir": ":blue-badge[Conferir]",
+    }
+    return mapa.get(status_tec, "")
+
+
+def _fmt_tamanho_arquivo(tamanho_bytes: int) -> str:
+    if tamanho_bytes >= 1024 * 1024:
+        return f"{tamanho_bytes / (1024 * 1024):.1f} MB"
+    if tamanho_bytes >= 1024:
+        return f"{tamanho_bytes / 1024:.0f} KB"
+    return f"{tamanho_bytes} B"
+
+
 # ------------------------------------------------------------------
-# Tela 2 — Cesta (triagem, saldo e documentos oficiais no PNCP)
+# Tela 2 — Triagem (quantidades, saldo real e descarte de inviáveis)
 # ------------------------------------------------------------------
 def _renderizar_tela_cesta(
     *,
@@ -2259,14 +2676,16 @@ def _renderizar_tela_cesta(
     nome_municipio_carona: str | None,
 ) -> None:
     arquivada = bool(cesta_ativa["arquivada"])
+    cid_ativo = int(cesta_ativa["id"])
     resumo = diagnosticar_etapa_cesta(itens_cesta_raw)
+    itens_aptos, itens_reprovados = separar_itens_aptos_e_reprovados(itens_cesta_raw)
 
     ch1, ch2 = st.columns([3, 1], vertical_alignment="bottom")
     with ch1:
         _renderizar_cabecalho_etapa(
-            "ETAPA 2 DE 4",
-            f"Cesta · {cesta_ativa['nome']}",
-            "Confirme saldo real (API) e documentos oficiais antes de contatar.",
+            "ETAPA 2 DE 5",
+            f"Triagem · {cesta_ativa['nome']}",
+            "Defina quantidades desejadas, confirme saldo real (API) e descarte atas inviáveis antes da conferência técnica.",
             key_suffix="cesta",
         )
     with ch2:
@@ -2289,45 +2708,51 @@ def _renderizar_tela_cesta(
                 width="stretch",
             )
 
-    if st.session_state.get("msg_cesta"):
-        st.success(st.session_state.pop("msg_cesta"), icon=":material/check_circle:")
+    with st.container(key="cesta_status_slot"):
+        if st.session_state.get("msg_cesta"):
+            msg_ok_cesta = st.session_state.pop("msg_cesta")
+            st.success(msg_ok_cesta, icon=":material/check_circle:")
+            st.toast(msg_ok_cesta, icon=":material/check_circle:")
 
-    erros_cesta = st.session_state.get("erros_cesta") or []
-    if erros_cesta:
-        st.error(
-            f"**BUSCA INCOMPLETA na cesta** — {len(erros_cesta)} consulta(s) falharam ao atualizar saldo/dados. "
-            "Os itens afetados continuam marcados como `conferir`.",
-            icon=":material/error:",
-        )
-        with st.expander("Ver detalhes dos erros da cesta"):
-            for e in erros_cesta:
-                st.write(f"- {e}")
+        erros_cesta = st.session_state.get("erros_cesta") or []
+        if erros_cesta:
+            st.error(
+                f"**BUSCA INCOMPLETA na triagem** — {len(erros_cesta)} consulta(s) falharam ao atualizar saldo/dados. "
+                "Os itens afetados continuam marcados como `conferir`.",
+                icon=":material/error:",
+            )
+            with st.expander("Ver detalhes dos erros da triagem"):
+                for e in erros_cesta:
+                    st.write(f"- {e}")
 
-    if "docs_pncp_cache_ui" not in st.session_state:
-        st.session_state["docs_pncp_cache_ui"] = {}
-    docs_ui: dict[str, dict[str, Any]] = st.session_state["docs_pncp_cache_ui"]
-
-    saldo_confirmados = max(0, resumo["total_itens"] - resumo["sem_saldo"])
-    docs_obtidos = sum(1 for it in itens_cesta_raw if _chave_item_ui(it) in docs_ui)
-    frac_saldo = (saldo_confirmados / resumo["total_itens"]) if resumo["total_itens"] > 0 else 0.0
-    frac_docs = (docs_obtidos / resumo["total_itens"]) if resumo["total_itens"] > 0 else 0.0
+    saldo_confirmados = max(0, resumo["itens_aptos"] - resumo["sem_saldo"])
+    frac_saldo = (saldo_confirmados / resumo["itens_aptos"]) if resumo["itens_aptos"] > 0 else 0.0
+    frac_conf = (
+        resumo["verificados_tecnicos"] / resumo["total_itens"]
+        if resumo["total_itens"] > 0
+        else 0.0
+    )
 
     m1, m2, m3, m4 = st.columns(4)
     with m1:
-        _renderizar_kpi_card("Itens na cesta", str(resumo["total_itens"]))
+        _renderizar_kpi_card(
+            "Itens aptos",
+            str(resumo["itens_aptos"]),
+            sufixo=f"de {resumo['total_itens']}" if resumo["reprovados_tecnicos"] > 0 else "",
+        )
     with m2:
         _renderizar_kpi_card(
             "Saldo confirmado",
             str(saldo_confirmados),
-            sufixo=f"de {resumo['total_itens']}",
+            sufixo=f"de {resumo['itens_aptos']}",
             progresso=frac_saldo,
         )
     with m3:
         _renderizar_kpi_card(
-            "Documentos obtidos",
-            str(docs_obtidos),
+            "Conferidos",
+            str(resumo["verificados_tecnicos"]),
             sufixo=f"de {resumo['total_itens']}",
-            progresso=frac_docs,
+            progresso=frac_conf,
         )
     with m4:
         _renderizar_kpi_card("Valor estimado", _fmt_moeda(resumo["valor_estimado"]))
@@ -2358,7 +2783,7 @@ def _renderizar_tela_cesta(
     with st.container(border=True):
         c_tit, c_ord, c_cols = st.columns([2, 2, 1], vertical_alignment="bottom")
         with c_tit:
-            st.markdown("**Triagem**")
+            st.markdown("**Triagem de atas**")
             st.caption("Ações valem para todos os itens, ou apenas para os marcados.")
         with c_ord:
             rotulo_ord = st.selectbox(
@@ -2383,15 +2808,10 @@ def _renderizar_tela_cesta(
         ev_cesta = _renderizar_tabela_selecionavel(
             df_cesta,
             key="tabela_cesta",
-            alt="Itens salvos na cesta para conferência de saldo e documentos",
+            alt="Itens salvos na cesta para triagem de saldo, quantidade e conferência técnica",
         )
         marcados = _extrair_linhas_selecionadas(ev_cesta, itens_ord)
         itens_alvo = marcados if marcados else itens_ord
-        alvo_desc = (
-            f"{len(marcados)} item(ns) marcado(s)"
-            if marcados
-            else f"todos os {len(itens_ord)} item(ns) da cesta"
-        )
 
         with st.container(horizontal=True):
             if st.button(
@@ -2411,7 +2831,7 @@ def _renderizar_tela_cesta(
                     on_progress=lambda f, m: barra_c.progress(f, text=m),
                 )
                 barra_c.empty()
-                repo_cestas.atualizar_itens(int(cesta_ativa["id"]), atualizados)
+                repo_cestas.atualizar_itens(cid_ativo, atualizados)
                 st.session_state["erros_cesta"] = resumo_c["erros"]
                 st.session_state["msg_cesta"] = (
                     f"Saldo/dados atualizados para **{resumo_c['tentados']}** item(ns): "
@@ -2420,11 +2840,16 @@ def _renderizar_tela_cesta(
                 )
                 st.rerun()
 
-            buscar_docs = st.button(
-                f"Buscar documentos PNCP ({len(itens_alvo)})",
-                icon=":material/description:",
-                key="btn_docs_cesta",
-            )
+            if len(marcados) == 1:
+                item_unico = marcados[0]
+                if st.button(
+                    f"Conferir item ({_formatar_item_curto(item_unico.get('item'))})",
+                    icon=":material/fact_check:",
+                    key="btn_ir_conferir_item",
+                ):
+                    st.session_state[f"pncp_sel_{cid_ativo}"] = _chave_item_ui(item_unico)
+                    st.session_state["etapa_atual"] = "conferir"
+                    st.rerun()
 
             if st.button(
                 f"Remover ({len(marcados)})",
@@ -2433,75 +2858,328 @@ def _renderizar_tela_cesta(
                 key="btn_rem_cesta",
             ):
                 removidos = repo_cestas.remover_itens(
-                    int(cesta_ativa["id"]), [_chave_item_ui(x) for x in marcados]
+                    cid_ativo, [_chave_item_ui(x) for x in marcados]
                 )
                 st.session_state["msg_cesta"] = f"{removidos} item(ns) removido(s) da cesta."
                 st.rerun()
 
+    # Card de quantidades desejadas e limite legal (50%) — movido de Contatar para Triagem
+    with st.container(border=True):
+        st.markdown("**Quantidades desejadas e limite legal (50%)**")
+        st.caption(
+            "Edite a coluna **Qtd. desejada**. O sistema compara automaticamente com o limite de 50% "
+            "(art. 86, § 4º) e com o saldo da API, atualizando o valor estimado da cesta."
+        )
+        if itens_reprovados:
+            st.caption(
+                f":material/info: {len(itens_reprovados)} item(ns) marcado(s) como **Não atende** "
+                "não entram na definição de quantidades (mas seguem preservados em **3 · Conferir**)."
+            )
+
+        if not itens_aptos:
+            st.info(
+                "Todos os itens desta cesta estão marcados como **Não atende**. "
+                "Revise a decisão em **3 · Conferir** ou pesquise novas atas.",
+                icon=":material/info:",
+            )
+        else:
+            quantidades_atuais: dict[str, float] = {}
+            linhas_qtd: list[dict[str, Any]] = []
+            mapa_chaves_qtd: list[str] = []
+            for item in itens_aptos:
+                chave_i = _chave_item_ui(item)
+                qtd_salva = max(1, int(round(float(item.get("quantidade_desejada") or 1.0))))
+                mapa_chaves_qtd.append(chave_i)
+                quantidades_atuais[chave_i] = float(qtd_salva)
+
+                lim_50 = item.get("limite_50_pct")
+                saldo_api = item.get("saldo_api")
+                if lim_50 is not None and qtd_salva > float(lim_50) + 1e-6:
+                    verif = f"Acima de 50% ({formatar_numero_br(float(lim_50))})"
+                elif saldo_api is not None and qtd_salva > float(saldo_api) + 1e-6:
+                    verif = f"Acima do saldo ({formatar_numero_br(float(saldo_api))})"
+                elif saldo_api is None:
+                    verif = "Saldo a conferir"
+                else:
+                    verif = "OK"
+
+                linhas_qtd.append(
+                    {
+                        "Ata": str(item.get("ata") or ""),
+                        "Item": str(item.get("item") or ""),
+                        "Descrição": str(item.get("descricao") or "")[:60],
+                        "Fornecedor": str(item.get("fornecedor_nome") or "conferir")[:32],
+                        "Conferência": str(item.get("verificacao_tecnica_status") or "Não verificada"),
+                        "Limite 50% (Lei)": float(lim_50) if lim_50 is not None else float("nan"),
+                        "Saldo API": _valor_texto_ou_conferir(saldo_api),
+                        "Qtd. desejada": qtd_salva,
+                        "Verificação": verif,
+                    }
+                )
+
+            colunas_desabilitadas = [
+                "Ata",
+                "Item",
+                "Descrição",
+                "Fornecedor",
+                "Conferência",
+                "Limite 50% (Lei)",
+                "Saldo API",
+                "Verificação",
+            ]
+            if arquivada:
+                colunas_desabilitadas.append("Qtd. desejada")
+
+            df_qtd_editado = st.data_editor(
+                pd.DataFrame(linhas_qtd),
+                hide_index=True,
+                disabled=colunas_desabilitadas,
+                column_config={
+                    "Limite 50% (Lei)": st.column_config.NumberColumn(format="%.2f"),
+                    "Qtd. desejada": st.column_config.NumberColumn(min_value=1, step=1, format="%d"),
+                },
+                key=f"editor_qtd_cesta_{cid_ativo}",
+                alt="Tabela de quantidades desejadas por item apto com verificação do limite legal de 50 por cento e saldo",
+            )
+
+            novas_quantidades: dict[str, float] = {}
+            alertas_qtd: list[str] = []
+            for idx_q, chave_i in enumerate(mapa_chaves_qtd):
+                raw_q = df_qtd_editado.iloc[idx_q]["Qtd. desejada"]
+                try:
+                    val_q = max(1.0, float(raw_q))
+                except (TypeError, ValueError):
+                    val_q = 1.0
+                novas_quantidades[chave_i] = val_q
+
+                item_ref = itens_aptos[idx_q]
+                lim_50 = item_ref.get("limite_50_pct")
+                saldo_api = item_ref.get("saldo_api")
+                if lim_50 is not None and val_q > float(lim_50) + 1e-6:
+                    alertas_qtd.append(
+                        f"Ata {item_ref.get('ata')} / Item {item_ref.get('item')}: quantidade "
+                        f"**{formatar_numero_br(val_q)}** ultrapassa o limite de 50% "
+                        f"({formatar_numero_br(float(lim_50))}) — art. 86, § 4º."
+                    )
+                if saldo_api is not None and val_q > float(saldo_api) + 1e-6:
+                    alertas_qtd.append(
+                        f"Ata {item_ref.get('ata')} / Item {item_ref.get('item')}: quantidade "
+                        f"**{formatar_numero_br(val_q)}** maior que o saldo da API "
+                        f"({formatar_numero_br(float(saldo_api))})."
+                    )
+
+            if not arquivada and novas_quantidades != quantidades_atuais:
+                repo_cestas.atualizar_quantidades(cid_ativo, novas_quantidades)
+                st.rerun()
+
+            for alerta_q in alertas_qtd:
+                st.warning(alerta_q, icon=":material/warning:")
+
+    _renderizar_barra_navegacao_rodape(
+        etapa_voltar="pesquisar",
+        label_voltar="Voltar para Pesquisar",
+        etapa_avancar="conferir",
+        label_avancar="Continuar para Conferir",
+        acao_extra=(
+            "Pular para Contatar",
+            ":material/mail:",
+            _ir_para_etapa,
+            ("contatar",),
+            {},
+        ),
+        key_prefix="nav_cesta",
+    )
+
+
+# ------------------------------------------------------------------
+# Tela 3 — Conferir (documentos oficiais PNCP e equivalência técnica)
+# ------------------------------------------------------------------
+def _renderizar_tela_conferir(
+    *,
+    repo_cestas: RepositorioCestas,
+    cesta_ativa: dict[str, Any],
+    itens_cesta_raw: list[dict[str, Any]],
+    cache: CacheSQLite,
+    consultor_contatos: ConsultorContatos,
+    pesos: PesosRanking,
+    saldo_min: float,
+    uf_carona: str,
+    municipio_ibge_carona: int | str | None,
+    nome_municipio_carona: str | None,
+) -> None:
+    arquivada = bool(cesta_ativa["arquivada"])
+    cid_ativo = int(cesta_ativa["id"])
+    resumo = diagnosticar_etapa_cesta(itens_cesta_raw)
+
+    _renderizar_cabecalho_etapa(
+        "ETAPA 3 DE 5",
+        f"Conferência técnica · {cesta_ativa['nome']}",
+        "Consulte documentos oficiais (PNCP / Compras.gov.br), compare propostas com sua especificação e registre o parecer técnico. Etapa opcional para itens simples.",
+        key_suffix="conferir",
+    )
+
+    if not itens_cesta_raw:
+        st.info(
+            "Sua cesta está vazia. Adicione atas em **Pesquisar** para iniciar a conferência técnica.",
+            icon=":material/info:",
+        )
+        _renderizar_barra_navegacao_rodape(
+            etapa_voltar="pesquisar",
+            label_voltar="Ir para Pesquisar",
+            key_prefix="nav_conferir_vazia",
+        )
+        return
+
+    with st.container(key="conferir_status_slot"):
+        msg_conf = st.session_state.pop("msg_conferir", None) or st.session_state.pop(
+            "msg_cesta", None
+        )
+        if msg_conf:
+            st.success(msg_conf, icon=":material/check_circle:")
+            st.toast(msg_conf, icon=":material/check_circle:")
+
+    if "docs_pncp_cache_ui" not in st.session_state:
+        st.session_state["docs_pncp_cache_ui"] = {}
+    if "ata_pdf_cache_ui" not in st.session_state:
+        st.session_state["ata_pdf_cache_ui"] = {}
+    if "propostas_inspecionadas_ui" not in st.session_state:
+        st.session_state["propostas_inspecionadas_ui"] = {}
+    if "pacotes_equiv_ui" not in st.session_state:
+        st.session_state["pacotes_equiv_ui"] = {}
+
+    docs_ui: dict[str, dict[str, Any]] = st.session_state["docs_pncp_cache_ui"]
+    ata_pdf_ui: dict[str, dict[str, Any]] = st.session_state["ata_pdf_cache_ui"]
+    prop_ui: dict[str, dict[str, Any]] = st.session_state["propostas_inspecionadas_ui"]
+    pacotes_ui: dict[str, dict[str, Any]] = st.session_state["pacotes_equiv_ui"]
+
+    chaves_com_docs_db = repo_cestas.listar_chaves_com_docs(cid_ativo)
+    chaves_com_docs = set(chaves_com_docs_db) | {
+        _chave_item_ui(it) for it in itens_cesta_raw if _chave_item_ui(it) in docs_ui
+    }
+    frac_conf = (
+        resumo["verificados_tecnicos"] / resumo["total_itens"]
+        if resumo["total_itens"] > 0
+        else 0.0
+    )
+    frac_docs = (
+        len(chaves_com_docs) / resumo["total_itens"] if resumo["total_itens"] > 0 else 0.0
+    )
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        _renderizar_kpi_card(
+            "Conferidos",
+            str(resumo["verificados_tecnicos"]),
+            sufixo=f"de {resumo['total_itens']}",
+            progresso=frac_conf,
+        )
+    with k2:
+        _renderizar_kpi_card("Atende / Ressalvas", str(resumo["atende_ou_ressalvas"]))
+    with k3:
+        _renderizar_kpi_card(
+            "Não atende",
+            str(resumo["reprovados_tecnicos"]),
+            sufixo="fora de Contatar" if resumo["reprovados_tecnicos"] > 0 else "",
+        )
+    with k4:
+        _renderizar_kpi_card(
+            "Documentos PNCP",
+            str(len(chaves_com_docs)),
+            sufixo=f"de {resumo['total_itens']}",
+            progresso=frac_docs,
+        )
+
+    contatos_fornecedores = _carregar_contatos_em_cache(itens_cesta_raw, consultor_contatos)
+    itens_pont = calcular_pontuacao_oportunidade(
+        itens_cesta_raw,
+        saldo_desejado=float(saldo_min),
+        pesos=pesos,
+        uf_carona=uf_carona or "",
+        municipio_ibge_carona=municipio_ibge_carona,
+        nome_municipio_carona=nome_municipio_carona,
+        contatos_fornecedores=contatos_fornecedores,
+    )
+    itens_ord = ordenar_itens(itens_pont, "oportunidade_desc")
+
+    op_todos = f"Todos ({len(itens_ord)})"
+    op_pend = f"Pendentes ({resumo['pendentes_conferencia']})"
+    op_ok = f"Atende / Ressalvas ({resumo['atende_ou_ressalvas']})"
+    op_rep = f"Não atende ({resumo['reprovados_tecnicos']})"
+
+    cf1, cf2 = st.columns([3.2, 1.4], vertical_alignment="center")
+    with cf1:
+        filtro_conf = st.segmented_control(
+            "Filtrar itens da conferência",
+            options=[op_todos, op_pend, op_ok, op_rep],
+            default=op_todos,
+            required=True,
+            label_visibility="collapsed",
+            key=f"filtro_conf_seg_{cid_ativo}",
+        )
+    if filtro_conf == op_pend:
+        itens_visiveis = [
+            it
+            for it in itens_ord
+            if str(it.get("verificacao_tecnica_status") or "Não verificada")
+            in ("Não verificada", "Conferir")
+        ]
+    elif filtro_conf == op_ok:
+        itens_visiveis = [
+            it
+            for it in itens_ord
+            if str(it.get("verificacao_tecnica_status") or "Não verificada")
+            in ("Atende", "Ressalvas")
+        ]
+    elif filtro_conf == op_rep:
+        itens_visiveis = [it for it in itens_ord if item_reprovado_tecnicamente(it)]
+    else:
+        itens_visiveis = itens_ord
+
+    with cf2:
+        buscar_docs = st.button(
+            f"Buscar documentos PNCP ({len(itens_visiveis)})",
+            icon=":material/description:",
+            disabled=len(itens_visiveis) == 0,
+            width="stretch",
+            key="btn_docs_cesta",
+        )
+
     if buscar_docs:
         cliente_docs = ApiClient(cache=cache, timeout=20, tentativas=2, espera_base=1.5)
-        with st.spinner(f"Consultando documentos oficiais no PNCP ({alvo_desc})..."):
-            for item in itens_alvo:
+        with st.spinner(
+            f"Consultando documentos oficiais no PNCP ({len(itens_visiveis)} item(ns))..."
+        ):
+            for item in itens_visiveis:
                 chave = _chave_item_ui(item)
-                erros_item: list[str] = []
-                arquivos_ata: list[dict[str, str]] = []
-                arquivos_compra: list[dict[str, str]] = []
-                detalhe_item: dict[str, Any] | None = None
-
-                dados_ata = extrair_dados_pncp_ata(item.get("codigo_pncp_ata"))
-                if dados_ata:
-                    cnpj_a, seq_c, ano_a, seq_a = dados_ata
-                    arqs_a, err_a = cliente_docs.consultar_pncp_arquivos_ata(
-                        cnpj_a, ano_a, seq_c, seq_a
-                    )
-                    if err_a:
-                        erros_item.append(err_a)
-                    elif arqs_a:
-                        arquivos_ata = arqs_a
-
-                dados_compra = extrair_cnpj_pncp_compra(item.get("codigo_pncp_compra"))
-                if dados_compra:
-                    cnpj_c, seq_c_int, ano_c = dados_compra
-                    arqs_c, err_c = cliente_docs.consultar_pncp_arquivos_compra(
-                        cnpj_c, ano_c, seq_c_int
-                    )
-                    if err_c:
-                        erros_item.append(err_c)
-                    elif arqs_c:
-                        arquivos_compra = arqs_c
-
-                    num_item_limpo = normalizar_numero_item(item.get("item"))
-                    if num_item_limpo.isdigit():
-                        det, err_d = cliente_docs.consultar_pncp_item_detalhe(
-                            cnpj_c, ano_c, seq_c_int, int(num_item_limpo)
-                        )
-                        if err_d:
-                            erros_item.append(err_d)
-                        else:
-                            detalhe_item = det
-
-                docs_ui[chave] = {
-                    "arquivos_ata": arquivos_ata,
-                    "arquivos_compra": arquivos_compra,
-                    "detalhe_item": detalhe_item,
-                    "erros": erros_item,
-                }
+                docs_ui[chave] = _consultar_documentos_pncp_item(
+                    cliente_docs,
+                    item,
+                    repo_cestas=repo_cestas,
+                    cesta_id=cid_ativo,
+                    arquivada=arquivada,
+                )
         st.rerun()
 
-    # Documentos oficiais (PNCP) em mestre-detalhe (Proposta A)
-    st.subheader("Documentos oficiais (PNCP)", anchor=False)
-    desc_cab = (
-        f"{len(itens_ord)} item(ns) na cesta · clique em um item à esquerda para abrir os links e PDFs."
-    )
-    if marcados:
-        desc_cab += f" (busca aplicada em: **{alvo_desc}**)"
-    st.caption(desc_cab)
+    if not itens_visiveis:
+        st.info(
+            "Nenhum item neste filtro. Selecione **Todos** acima para visualizar os demais itens da cesta.",
+            icon=":material/info:",
+        )
+        _renderizar_barra_navegacao_rodape(
+            etapa_voltar="cesta",
+            label_voltar="Voltar para Triagem",
+            etapa_avancar="contatar",
+            label_avancar=f"Continuar para Contatar ({resumo['itens_aptos']})",
+            key_prefix="nav_conferir",
+        )
+        return
 
     col_mestre, col_detalhe = st.columns([2, 3])
-    chaves_ord = [_chave_item_ui(it) for it in itens_ord]
-    mapa_itens = {_chave_item_ui(it): it for it in itens_ord}
+    chaves_ord = [_chave_item_ui(it) for it in itens_visiveis]
+    mapa_itens = {_chave_item_ui(it): it for it in itens_visiveis}
+    anexos_por_item = repo_cestas.contar_anexos_por_item(cid_ativo)
 
-    key_pncp_sel = f"pncp_sel_{cesta_ativa['id']}"
+    key_pncp_sel = f"pncp_sel_{cid_ativo}"
     if st.session_state.get(key_pncp_sel) not in mapa_itens:
         st.session_state[key_pncp_sel] = chaves_ord[0]
     chave_sel = str(st.session_state[key_pncp_sel])
@@ -2512,7 +3190,7 @@ def _renderizar_tela_cesta(
                 '<div style="padding:7px 12px;font-size:11px;letter-spacing:0.08em;'
                 'text-transform:uppercase;font-weight:600;color:#9A9EA4;'
                 'background:#FAFAF8;border-bottom:1px solid #E6E4DE;">'
-                f"Itens da cesta ({len(itens_ord)})"
+                f"Itens exibidos ({len(itens_visiveis)})"
                 "</div>"
             )
             for idx_m, ch in enumerate(chaves_ord):
@@ -2524,11 +3202,21 @@ def _renderizar_tela_cesta(
                 )
                 badge_doc = (
                     ":green-badge[Docs ok]"
-                    if ch in docs_ui
+                    if ch in chaves_com_docs
                     else ":gray-badge[Não buscado]"
                 )
+                badge_tec = _badge_verificacao_tecnica(
+                    str(it.get("verificacao_tecnica_status") or "Não verificada")
+                )
+                qtd_anx = anexos_por_item.get(ch, 0)
+                badge_anx = (
+                    f":gray-badge[{qtd_anx} anexo{'s' if qtd_anx != 1 else ''}]"
+                    if qtd_anx > 0
+                    else ""
+                )
+                badges_linha = " ".join(b for b in (badge_doc, badge_tec, badge_anx) if b)
                 label_m = (
-                    f"**{it.get('ata')} · item {item_curto}**  {badge_doc}  \n"
+                    f"**{it.get('ata')} · item {item_curto}**  {badges_linha}  \n"
                     f":gray[{forn_limpo}]"
                 )
                 wrap_key = "pncp_item_ativo" if eh_sel else f"pncp_item_inativo_{idx_m}"
@@ -2545,6 +3233,7 @@ def _renderizar_tela_cesta(
     with col_detalhe:
         item_det = mapa_itens[chave_sel]
         item_det_curto = _formatar_item_curto(item_det.get("item"))
+        chave_segura = re.sub(r"[^A-Za-z0-9_]", "_", chave_sel)
         forn_det = _formatar_nome_limpo(
             item_det.get("fornecedor_nome") or "conferir", max_len=48
         )
@@ -2558,7 +3247,18 @@ def _renderizar_tela_cesta(
             if item_det.get("valor_unitario") is not None
             else "conferir"
         )
-        with st.container(border=True):
+        qtd_det = max(1, int(round(float(item_det.get("quantidade_desejada") or 1.0))))
+        conf_salva = repo_cestas.obter_conferencia_item(cid_ativo, chave_sel)
+        if chave_sel not in docs_ui and isinstance(conf_salva.get("docs_pncp"), dict):
+            docs_ui[chave_sel] = conf_salva["docs_pncp"]
+        info_docs = docs_ui.get(chave_sel)
+        compra_meta = (info_docs or {}).get("compra_meta") if isinstance(info_docs, dict) else None
+        link_origem = url_https_segura(
+            (compra_meta or {}).get("link_sistema_origem")
+            or item_det.get("link_sistema_origem")
+        )
+
+        with st.container(border=True, key=f"cesta_detalhe_card_{cesta_ativa['id']}"):
             st.html(
                 '<div style="padding-bottom:10px;border-bottom:1px solid #E6E4DE;margin-bottom:8px;">'
                 '<div style="font-size:15px;font-weight:600;color:#1B1F24;line-height:1.3;">'
@@ -2567,14 +3267,14 @@ def _renderizar_tela_cesta(
                 '<div style="font-size:12px;color:#666B72;margin-top:2px;line-height:1.4;">'
                 f"{html.escape(forn_det)} · {html.escape(org_det)} · "
                 f'<strong style="color:#1B1F24;">{html.escape(val_txt)}</strong> · '
-                f"vence {html.escape(fim_txt)}"
+                f"qtd {qtd_det} · vence {html.escape(fim_txt)}"
                 "</div>"
                 "</div>"
             )
 
             link_ata = url_https_segura(item_det.get("link_ata_pncp"))
             link_compra = url_https_segura(item_det.get("link_compra_pncp"))
-            lc1, lc2 = st.columns(2)
+            lc1, lc2, lc3 = st.columns(3)
             with lc1:
                 if link_ata:
                     st.link_button(
@@ -2595,94 +3295,908 @@ def _renderizar_tela_cesta(
                     )
                 else:
                     st.caption("Link do edital: conferir")
-
-            info_docs = docs_ui.get(chave_sel)
-            if info_docs is None:
-                st.caption("Clique em **Buscar documentos PNCP** acima para carregar os anexos oficiais.")
-            else:
-                for e in info_docs.get("erros") or []:
-                    st.warning(f"Falha parcial: {e}", icon=":material/warning:")
-
-                det = info_docs.get("detalhe_item")
-                if isinstance(det, dict):
-                    val_est = det.get("valor_unitario_estimado")
-                    val_est_txt = (
-                        _fmt_moeda(float(val_est)) if val_est is not None else "conferir"
+            with lc3:
+                if link_origem:
+                    st.link_button(
+                        "Compras.gov.br",
+                        link_origem,
+                        icon=":material/open_in_new:",
+                        width="stretch",
+                        help="Abre a contratação no Compras.gov.br para baixar a proposta anexada pela empresa.",
                     )
-                    un_txt = str(det.get("unidade_medida") or "conferir")
-                    crit_txt = str(det.get("criterio_julgamento") or "conferir")
-                    st.html(
-                        '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));'
-                        'gap:12px;padding:8px 0 6px 0;font-size:12px;">'
-                        '<div><div style="color:#666B72;">Valor estimado</div>'
-                        f'<div style="font-weight:600;color:#1B1F24;margin-top:2px;">{html.escape(val_est_txt)}</div></div>'
-                        '<div><div style="color:#666B72;">Unidade</div>'
-                        f'<div style="font-weight:600;color:#1B1F24;margin-top:2px;">{html.escape(un_txt)}</div></div>'
-                        '<div><div style="color:#666B72;">Critério</div>'
-                        f'<div style="font-weight:600;color:#1B1F24;margin-top:2px;">{html.escape(crit_txt)}</div></div>'
-                        "</div>"
-                    )
-                    if det.get("informacao_complementar"):
-                        st.caption(f"Informação complementar: {det['informacao_complementar']}")
+                else:
+                    if st.button(
+                        "Link Compras.gov.br",
+                        icon=":material/link:",
+                        width="stretch",
+                        key=f"btn_link_origem_{cesta_ativa['id']}_{chave_segura}",
+                        help="Consulta o PNCP para obter o link direto da contratação no Compras.gov.br.",
+                    ):
+                        cliente_um = ApiClient(cache=cache, timeout=20, tentativas=2, espera_base=1.5)
+                        with st.spinner("Consultando link do sistema de origem no PNCP..."):
+                            docs_ui[chave_sel] = _consultar_documentos_pncp_item(
+                                cliente_um,
+                                item_det,
+                                repo_cestas=repo_cestas,
+                                cesta_id=int(cesta_ativa["id"]),
+                                arquivada=arquivada,
+                            )
+                        st.rerun()
 
-                arqs_ata = info_docs.get("arquivos_ata") or []
-                arqs_compra = info_docs.get("arquivos_compra") or []
-                if arqs_ata:
-                    st.html(
-                        '<div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;'
-                        'font-weight:600;color:#9A9EA4;margin-top:8px;margin-bottom:2px;">'
-                        "Arquivos da ata</div>"
+            tab_docs_pncp, tab_equiv = st.tabs(
+                ["Documentos PNCP", "Conferir equivalência"],
+                key=f"tabs_cesta_det_{cesta_ativa['id']}",
+                on_change="rerun",
+            )
+
+            with tab_docs_pncp:
+                if info_docs is None:
+                    st.caption(
+                        "Clique em **Buscar documentos PNCP** acima para carregar os anexos oficiais "
+                        "e o link direto do **Compras.gov.br**."
                     )
-                    for doc in arqs_ata:
-                        url_doc = url_https_segura(doc.get("url"))
-                        if not url_doc:
-                            continue
-                        titulo_doc = limpar_texto_externo_curto(doc.get("titulo") or "Documento")
-                        data_doc = limpar_texto_externo_curto(
-                            doc.get("data_publicacao") or "", max_len=20
+                else:
+                    for e in info_docs.get("erros") or []:
+                        st.warning(f"Falha parcial: {e}", icon=":material/warning:")
+
+                    det = info_docs.get("detalhe_item")
+                    if isinstance(det, dict):
+                        val_est = det.get("valor_unitario_estimado")
+                        val_est_txt = (
+                            _fmt_moeda(float(val_est)) if val_est is not None else "conferir"
                         )
-                        pub = f" ({data_doc})" if data_doc else ""
-                        st.link_button(
-                            f"{titulo_doc}{pub}",
-                            url_doc,
+                        un_txt = str(det.get("unidade_medida") or "conferir")
+                        crit_txt = str(det.get("criterio_julgamento") or "conferir")
+                        st.html(
+                            '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));'
+                            'gap:12px;padding:8px 0 6px 0;font-size:12px;">'
+                            '<div><div style="color:#666B72;">Valor estimado</div>'
+                            f'<div style="font-weight:600;color:#1B1F24;margin-top:2px;">{html.escape(val_est_txt)}</div></div>'
+                            '<div><div style="color:#666B72;">Unidade</div>'
+                            f'<div style="font-weight:600;color:#1B1F24;margin-top:2px;">{html.escape(un_txt)}</div></div>'
+                            '<div><div style="color:#666B72;">Critério</div>'
+                            f'<div style="font-weight:600;color:#1B1F24;margin-top:2px;">{html.escape(crit_txt)}</div></div>'
+                            "</div>"
+                        )
+                        if det.get("informacao_complementar"):
+                            st.caption(f"Informação complementar: {det['informacao_complementar']}")
+
+                    arqs_ata = info_docs.get("arquivos_ata") or []
+                    arqs_compra = info_docs.get("arquivos_compra") or []
+                    if arqs_ata:
+                        st.html(
+                            '<div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;'
+                            'font-weight:600;color:#9A9EA4;margin-top:8px;margin-bottom:2px;">'
+                            "Arquivos da ata</div>"
+                        )
+                        for doc in arqs_ata:
+                            url_doc = url_https_segura(doc.get("url"))
+                            if not url_doc:
+                                continue
+                            titulo_doc = limpar_texto_externo_curto(doc.get("titulo") or "Documento")
+                            data_doc = limpar_texto_externo_curto(
+                                doc.get("data_publicacao") or "", max_len=20
+                            )
+                            pub = f" ({data_doc})" if data_doc else ""
+                            st.link_button(
+                                f"{titulo_doc}{pub}",
+                                url_doc,
+                                icon=":material/description:",
+                                type="tertiary",
+                            )
+                    if arqs_compra:
+                        st.html(
+                            '<div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;'
+                            'font-weight:600;color:#9A9EA4;margin-top:10px;margin-bottom:2px;">'
+                            "Edital / Termo de Referência</div>"
+                        )
+                        for doc in arqs_compra:
+                            url_doc = url_https_segura(doc.get("url"))
+                            if not url_doc:
+                                continue
+                            titulo_doc = limpar_texto_externo_curto(doc.get("titulo") or "Documento")
+                            data_doc = limpar_texto_externo_curto(
+                                doc.get("data_publicacao") or "", max_len=20
+                            )
+                            pub = f" ({data_doc})" if data_doc else ""
+                            st.link_button(
+                                f"{titulo_doc}{pub}",
+                                url_doc,
+                                icon=":material/description:",
+                                type="tertiary",
+                            )
+                    if not arqs_ata and not arqs_compra and not info_docs.get("erros"):
+                        st.caption("Nenhum anexo retornado pelo PNCP para este item.")
+
+            with tab_equiv:
+                # Hidrata trecho da Ata salvo no banco quando ainda não carregado na sessão
+                if chave_sel not in ata_pdf_ui and (
+                    conf_salva.get("ata_trecho") or conf_salva.get("ata_pdf_bytes")
+                ):
+                    ata_pdf_ui[chave_sel] = {
+                        "erro": None,
+                        "aviso": None,
+                        "trecho_ata": conf_salva.get("ata_trecho"),
+                        "pdf_bytes": conf_salva.get("ata_pdf_bytes"),
+                        "pdf_nome": conf_salva.get("ata_pdf_nome") or "",
+                    }
+
+                # 1 · Especificação desejada pela UASG
+                esp_salva = str(item_det.get("especificacao_uasg") or "")
+                esp_key = f"esp_uasg_{cid_ativo}_{chave_segura}"
+                if esp_key not in st.session_state:
+                    st.session_state[esp_key] = esp_salva
+
+                esp_atual = st.text_area(
+                    "1 · Especificação desejada pela UASG",
+                    key=esp_key,
+                    height=115,
+                    disabled=arquivada,
+                    placeholder=(
+                        "Cole aqui a especificação técnica do DFD / Termo de Referência da sua UASG "
+                        "(dimensões, material, tensão elétrica, acessórios, garantia, normas etc.)."
+                    ),
+                )
+                with st.container(horizontal=True):
+                    if st.button(
+                        "Salvar especificação",
+                        icon=":material/save:",
+                        disabled=arquivada,
+                        key=f"btn_salvar_esp_{cid_ativo}_{chave_segura}",
+                    ):
+                        repo_cestas.atualizar_verificacao_tecnica(
+                            cid_ativo,
+                            chave_sel,
+                            especificacao_uasg=esp_atual,
+                        )
+                        st.session_state["msg_conferir"] = "Especificação da UASG salva neste item."
+                        st.rerun()
+                    if st.button(
+                        f"Aplicar a toda a cesta ({len(itens_ord)})",
+                        icon=":material/content_copy:",
+                        disabled=arquivada or not esp_atual.strip(),
+                        key=f"btn_aplicar_esp_cesta_{cid_ativo}_{chave_segura}",
+                        help="Copia esta especificação para todos os itens desta cesta (útil quando todas as atas concorrem para o mesmo produto).",
+                    ):
+                        qtd_alt = repo_cestas.aplicar_especificacao_cesta(
+                            cid_ativo, esp_atual
+                        )
+                        for ch_outro in [_chave_item_ui(it) for it in itens_ord]:
+                            k_outro = f"esp_uasg_{cid_ativo}_{re.sub(r'[^A-Za-z0-9_]', '_', ch_outro)}"
+                            if k_outro != esp_key:
+                                st.session_state[k_outro] = esp_atual
+                        st.session_state["msg_conferir"] = (
+                            f"Especificação aplicada a **{qtd_alt}** item(ns) da cesta."
+                        )
+                        st.rerun()
+
+                st.divider()
+
+                # 2 · Camada 1 — Triagem rápida pela Ata (PDF oficial do PNCP)
+                st.markdown("**2 · Camada 1 — Triagem pela Ata (PNCP)**")
+                st.caption(
+                    "Lê o PDF oficial da Ata no PNCP e localiza o trecho deste item para descartar "
+                    "rapidamente incompatibilidades óbvias (marca, modelo ou especificação)."
+                )
+                if st.button(
+                    "Ler item no PDF da Ata (PNCP)",
+                    icon=":material/auto_stories:",
+                    key=f"btn_ler_ata_{cid_ativo}_{chave_segura}",
+                ):
+                    cliente_ata = ApiClient(cache=cache, timeout=25, tentativas=2, espera_base=1.5)
+                    with st.spinner("Baixando e lendo o PDF da Ata no PNCP..."):
+                        if chave_sel not in docs_ui:
+                            docs_ui[chave_sel] = _consultar_documentos_pncp_item(
+                                cliente_ata,
+                                item_det,
+                                repo_cestas=repo_cestas,
+                                cesta_id=cid_ativo,
+                                arquivada=arquivada,
+                            )
+                        arqs_ata_disp = (docs_ui.get(chave_sel) or {}).get("arquivos_ata") or []
+                        if not arqs_ata_disp:
+                            ata_pdf_ui[chave_sel] = {
+                                "erro": "O PNCP não retornou arquivo PDF da Ata para este item.",
+                                "trecho_ata": None,
+                                "pdf_bytes": None,
+                                "pdf_nome": "",
+                            }
+                        else:
+                            url_ata_pdf = url_https_segura(arqs_ata_disp[0].get("url"))
+                            titulo_ata_pdf = limpar_texto_externo_curto(
+                                arqs_ata_disp[0].get("titulo") or "Ata_PNCP.pdf"
+                            )
+                            bytes_pdf, nome_arq_pdf, err_dl = cliente_ata.baixar_arquivo_pncp(url_ata_pdf)
+                            if err_dl or not bytes_pdf:
+                                ata_pdf_ui[chave_sel] = {
+                                    "erro": err_dl or "Não foi possível baixar o PDF da Ata.",
+                                    "trecho_ata": None,
+                                    "pdf_bytes": None,
+                                    "pdf_nome": "",
+                                }
+                            else:
+                                res_pdf = extrair_texto_pdf(bytes_pdf)
+                                if res_pdf.erro:
+                                    ata_pdf_ui[chave_sel] = {
+                                        "erro": res_pdf.erro,
+                                        "trecho_ata": None,
+                                        "pdf_bytes": bytes_pdf,
+                                        "pdf_nome": nome_arq_pdf,
+                                    }
+                                elif res_pdf.provavelmente_escaneado:
+                                    ata_pdf_ui[chave_sel] = {
+                                        "erro": None,
+                                        "aviso": (
+                                            f"O PDF da Ata ({res_pdf.total_paginas} pág.) parece escaneado "
+                                            "como imagem (sem texto selecionável). Ele será incluído no "
+                                            "pacote .zip para conferência visual."
+                                        ),
+                                        "trecho_ata": None,
+                                        "pdf_bytes": bytes_pdf,
+                                        "pdf_nome": nome_arq_pdf,
+                                    }
+                                    if not arquivada:
+                                        repo_cestas.salvar_conferencia_item(
+                                            cid_ativo,
+                                            chave_sel,
+                                            ata_trecho=None,
+                                            ata_pdf_nome=nome_arq_pdf,
+                                            ata_pdf_bytes=bytes_pdf,
+                                        )
+                                else:
+                                    loc = localizar_trecho_item_texto(
+                                        res_pdf.paginas,
+                                        item_det.get("item") or "",
+                                        descricao_referencia=str(item_det.get("descricao") or ""),
+                                        valor_unitario=item_det.get("valor_unitario"),
+                                    )
+                                    loc["arquivo_nome"] = f"{titulo_ata_pdf} ({nome_arq_pdf})"
+                                    loc["total_paginas"] = res_pdf.total_paginas
+                                    trecho_salvar = loc if loc["encontrado"] else None
+                                    ata_pdf_ui[chave_sel] = {
+                                        "erro": None,
+                                        "aviso": (
+                                            None
+                                            if loc["encontrado"]
+                                            else (
+                                                f"O item {item_det_curto} não foi localizado automaticamente "
+                                                f"nas {res_pdf.total_paginas} páginas do PDF da Ata. "
+                                                "Confira o arquivo diretamente ou anexe a proposta abaixo."
+                                            )
+                                        ),
+                                        "trecho_ata": trecho_salvar,
+                                        "pdf_bytes": bytes_pdf,
+                                        "pdf_nome": nome_arq_pdf,
+                                    }
+                                    if not arquivada:
+                                        repo_cestas.salvar_conferencia_item(
+                                            cid_ativo,
+                                            chave_sel,
+                                            ata_trecho=trecho_salvar,
+                                            ata_pdf_nome=nome_arq_pdf,
+                                            ata_pdf_bytes=bytes_pdf,
+                                        )
+                    st.rerun()
+
+                info_ata_pdf = ata_pdf_ui.get(chave_sel)
+                if isinstance(info_ata_pdf, dict):
+                    if info_ata_pdf.get("erro"):
+                        st.warning(info_ata_pdf["erro"], icon=":material/warning:")
+                    if info_ata_pdf.get("aviso"):
+                        st.info(info_ata_pdf["aviso"], icon=":material/info:")
+                    trecho_ata_salvo = info_ata_pdf.get("trecho_ata")
+                    if isinstance(trecho_ata_salvo, dict) and trecho_ata_salvo.get("trecho"):
+                        p_ini = trecho_ata_salvo.get("pagina_inicial")
+                        p_fim = trecho_ata_salvo.get("pagina_final")
+                        pag_txt = f"pág. {p_ini}" if p_ini == p_fim else f"pág. {p_ini}–{p_fim}"
+                        conf_txt = str(trecho_ata_salvo.get("confianca") or "media")
+                        st.caption(
+                            f"Trecho encontrado na Ata ({pag_txt} de {trecho_ata_salvo.get('total_paginas', '?')} "
+                            f"· confiança: **{conf_txt}**):"
+                        )
+                        altura_ata = (
+                            220
+                            if (
+                                len(trecho_ata_salvo["trecho"]) > 550
+                                or len(trecho_ata_salvo["trecho"].splitlines()) > 8
+                            )
+                            else "content"
+                        )
+                        st.code(
+                            trecho_ata_salvo["trecho"],
+                            language=None,
+                            wrap_lines=True,
+                            height=altura_ata,
+                        )
+
+                st.divider()
+
+                # 3 · Camada 2 — Proposta e catálogo da empresa (PDF ou ZIP)
+                st.markdown("**3 · Camada 2 — Proposta / catálogo da empresa (PDF ou ZIP)**")
+                st.caption(
+                    "Baixe o arquivo da proposta no **Compras.gov.br** (ou use o arquivo enviado pelo fornecedor) "
+                    "e envie abaixo. Se for um **.zip**, certidões e documentos de habilitação são desmarcados automaticamente."
+                )
+
+                anexos_salvos_db = conf_salva.get("anexos") or []
+                arquivos_salvos_selecionados: list[ArquivoInspecionado] = []
+                if anexos_salvos_db:
+                    st.caption(f"**Arquivos salvos neste item ({len(anexos_salvos_db)}):**")
+                    for anx in anexos_salvos_db:
+                        arq_salvo_obj = ArquivoInspecionado(
+                            id_arquivo=anx["id_arquivo"],
+                            nome_exibicao=anx["nome_exibicao"],
+                            origem_zip=anx["origem_zip"],
+                            extensao=anx["extensao"],
+                            tamanho_bytes=anx["tamanho_bytes"],
+                            categoria=anx["categoria"],
+                            motivo_categoria=anx["motivo_categoria"],
+                            selecionado_padrao=True,
+                            conteudo_bytes=anx["conteudo_bytes"],
+                            suporta_extracao_texto=anx["suporta_extracao_texto"],
+                            aviso=anx["aviso"],
+                        )
+                        origem_s = f" (de {arq_salvo_obj.origem_zip})" if arq_salvo_obj.origem_zip else ""
+                        c_chk_s, c_dl_s, c_rm_s = st.columns([8, 1, 1], vertical_alignment="center")
+                        with c_chk_s:
+                            usar_salvo = st.checkbox(
+                                f"[Salvo] {arq_salvo_obj.nome_exibicao} · "
+                                f"{_fmt_tamanho_arquivo(arq_salvo_obj.tamanho_bytes)}{origem_s}",
+                                value=True,
+                                help=arq_salvo_obj.motivo_categoria or "Arquivo salvo na cesta",
+                                key=f"chk_salvo_{cid_ativo}_{chave_segura}_{anx['db_id']}",
+                            )
+                            if usar_salvo:
+                                arquivos_salvos_selecionados.append(arq_salvo_obj)
+                        with c_dl_s:
+                            st.download_button(
+                                "",
+                                data=arq_salvo_obj.conteudo_bytes,
+                                file_name=Path(arq_salvo_obj.nome_exibicao).name or "anexo",
+                                icon=":material/download:",
+                                help=f"Baixar {arq_salvo_obj.nome_exibicao}",
+                                key=f"btn_dl_anx_{cid_ativo}_{chave_segura}_{anx['db_id']}",
+                            )
+                        with c_rm_s:
+                            if st.button(
+                                "",
+                                icon=":material/delete:",
+                                disabled=arquivada,
+                                help=f"Remover {arq_salvo_obj.nome_exibicao} dos arquivos salvos",
+                                key=f"btn_rm_anx_{cid_ativo}_{chave_segura}_{anx['db_id']}",
+                            ):
+                                repo_cestas.remover_anexo_item(cid_ativo, chave_sel, int(anx["db_id"]))
+                                pacotes_ui.pop(chave_sel, None)
+                                st.rerun()
+
+                up_ver_key = f"up_ver_{cid_ativo}_{chave_segura}"
+                up_ver = int(st.session_state.get(up_ver_key, 0))
+                up_widget_key = (
+                    f"up_prop_{cid_ativo}_{chave_segura}"
+                    if up_ver == 0
+                    else f"up_prop_{cid_ativo}_{chave_segura}_v{up_ver}"
+                )
+                uploads_prop = st.file_uploader(
+                    "Arquivos da proposta ou catálogo (.pdf, .zip, .docx, .xlsx, .txt ou imagens)",
+                    type=["pdf", "zip", "docx", "xlsx", "txt", "csv", "png", "jpg", "jpeg", "webp"],
+                    accept_multiple_files=True,
+                    disabled=arquivada,
+                    key=up_widget_key,
+                )
+
+                novos_arquivos_selecionados: list[ArquivoInspecionado] = []
+                if uploads_prop:
+                    assinatura_up = tuple((f.name, f.size) for f in uploads_prop)
+                    cache_up = prop_ui.get(chave_sel)
+                    if not isinstance(cache_up, dict) or cache_up.get("assinatura") != assinatura_up:
+                        lista_bruta = [(f.name, f.getvalue()) for f in uploads_prop]
+                        arqs_insp, avisos_up = inspecionar_arquivos_enviados(lista_bruta)
+                        prop_ui[chave_sel] = {
+                            "assinatura": assinatura_up,
+                            "arquivos": arqs_insp,
+                            "avisos": avisos_up,
+                        }
+                    arqs_insp = prop_ui[chave_sel]["arquivos"]
+                    avisos_up = prop_ui[chave_sel]["avisos"]
+
+                    for av in avisos_up:
+                        st.warning(av, icon=":material/warning:")
+
+                    qtd_hab = sum(1 for a in arqs_insp if a.categoria == "habilitacao_ignorar")
+                    qtd_prop = sum(1 for a in arqs_insp if a.categoria == "proposta_catalogo")
+                    st.caption(
+                        f"**{len(arqs_insp)}** novo(s) arquivo(s) identificado(s): "
+                        f"**{qtd_prop}** proposta/catálogo · **{qtd_hab}** habilitação (desmarcado por padrão)."
+                    )
+                    for idx_a, arq in enumerate(arqs_insp):
+                        origem_txt = f" (de {arq.origem_zip})" if arq.origem_zip else ""
+                        cat_tag = (
+                            "Proposta/Catálogo"
+                            if arq.categoria == "proposta_catalogo"
+                            else "Habilitação"
+                            if arq.categoria == "habilitacao_ignorar"
+                            else "Verificar"
+                        )
+                        rotulo_chk = (
+                            f"[{cat_tag}] {arq.nome_exibicao} · {_fmt_tamanho_arquivo(arq.tamanho_bytes)}"
+                            f"{origem_txt}"
+                        )
+                        marcado_arq = st.checkbox(
+                            rotulo_chk,
+                            value=arq.selecionado_padrao,
+                            help=arq.motivo_categoria + (f" · {arq.aviso}" if arq.aviso else ""),
+                            key=f"chk_arq_{cid_ativo}_{chave_segura}_v{up_ver}_{idx_a}_{arq.id_arquivo}",
+                        )
+                        if marcado_arq:
+                            novos_arquivos_selecionados.append(arq)
+                else:
+                    prop_ui.pop(chave_sel, None)
+
+                # Combina arquivos salvos marcados + novos arquivos marcados (sem duplicatas)
+                arquivos_selecionados: list[ArquivoInspecionado] = []
+                sigs_sel: set[tuple[str, int]] = set()
+                for arq_cand in arquivos_salvos_selecionados + novos_arquivos_selecionados:
+                    sig = (arq_cand.nome_exibicao, arq_cand.tamanho_bytes)
+                    if sig not in sigs_sel:
+                        sigs_sel.add(sig)
+                        arquivos_selecionados.append(arq_cand)
+
+                st.divider()
+
+                # 4 · Analisar equivalência (Modo Híbrido)
+                st.markdown("**4 · Analisar equivalência (Modo Híbrido)**")
+                cfg_ia = carregar_config_ia()
+                if "erro_ia_ui" not in st.session_state:
+                    st.session_state["erro_ia_ui"] = {}
+                erros_ia_ui: dict[str, str] = st.session_state["erro_ia_ui"]
+
+                with st.expander(
+                    "Ver / editar regras de comparação (Skill)",
+                    icon=":material/tune:",
+                    key=f"exp_regras_comp_{cid_ativo}_{chave_segura}",
+                ):
+                    regras_salvas = carregar_regras_comparacao()
+                    key_regras_ed = f"txt_regras_comp_{cid_ativo}_{chave_segura}"
+                    if key_regras_ed not in st.session_state:
+                        st.session_state[key_regras_ed] = regras_salvas
+                    novo_txt_regras = st.text_area(
+                        "Regras de comparação técnica (salvas em config/regras_comparacao.md)",
+                        key=key_regras_ed,
+                        height=220,
+                    )
+                    with st.container(horizontal=True):
+                        if st.button(
+                            "Salvar regras",
+                            icon=":material/save:",
+                            key=f"btn_salvar_regras_{cid_ativo}_{chave_segura}",
+                        ):
+                            try:
+                                salvar_regras_comparacao(novo_txt_regras)
+                                st.success("Regras de comparação salvas.", icon=":material/check_circle:")
+                            except ValueError as exc:
+                                st.error(str(exc), icon=":material/error:")
+                        st.button(
+                            "Restaurar padrão",
+                            icon=":material/restart_alt:",
+                            key=f"btn_restaurar_regras_{cid_ativo}_{chave_segura}",
+                            on_click=_cb_restaurar_regras_comparacao,
+                            args=(key_regras_ed,),
+                        )
+
+                clicar_analisar_ia = False
+                clicar_gerar_pacote = False
+                forcar_visual_ia = False
+                tem_chave_ia = bool(cfg_ia.get("api_key"))
+
+                with st.container(horizontal=True):
+                    if tem_chave_ia:
+                        clicar_analisar_ia = st.button(
+                            "Analisar com IA agora (1 clique)",
+                            type="primary",
+                            icon=":material/auto_awesome:",
+                            disabled=arquivada,
+                            key=f"btn_analisar_ia_{cid_ativo}_{chave_segura}",
+                        )
+                        clicar_gerar_pacote = st.button(
+                            "Gerar pacote de comparação",
+                            type="secondary",
+                            icon=":material/fact_check:",
+                            key=f"btn_gerar_pacote_{cid_ativo}_{chave_segura}",
+                        )
+                    else:
+                        clicar_gerar_pacote = st.button(
+                            "Gerar pacote de comparação",
+                            type="primary",
+                            icon=":material/fact_check:",
+                            key=f"btn_gerar_pacote_{cid_ativo}_{chave_segura}",
+                        )
+
+                if tem_chave_ia:
+                    forcar_visual_ia = st.checkbox(
+                        "Enviar PDFs também como imagem (leitura visual de fotos/tabelas — mais lento)",
+                        value=False,
+                        disabled=arquivada,
+                        key=f"chk_vis_ia_{cid_ativo}_{chave_segura}",
+                        help=(
+                            "Por padrão, PDFs com texto legível são enviados apenas como texto (muito mais rápido), "
+                            "enquanto imagens e PDFs escaneados sempre vão em modo visual. Marque esta opção se a "
+                            "proposta tiver fotos, desenhos ou tabelas que só aparecem bem visualmente."
+                        ),
+                    )
+                    st.caption(
+                        f"IA ativa: **{cfg_ia['modelo']}** ({mascarar_chave_api(cfg_ia['api_key'])}) · "
+                        "PDFs com texto vão em modo rápido; imagens e PDFs escaneados vão automaticamente "
+                        "em modo visual. O pacote gratuito continua disponível como plano B."
+                    )
+                else:
+                    st.caption(
+                        "Sem chave de API: use o modo assistido gratuito (copiar prompt ou baixar `.zip`). "
+                        "Para análise em 1 clique dentro do app (incluindo PDFs escaneados e imagens), "
+                        "cadastre uma chave gratuita do Google AI Studio em **Configurações** na barra lateral."
+                    )
+
+                if clicar_gerar_pacote or clicar_analisar_ia:
+                    trecho_c1 = (ata_pdf_ui.get(chave_sel) or {}).get("trecho_ata")
+                    ata_bytes_zip = (ata_pdf_ui.get(chave_sel) or {}).get("pdf_bytes")
+                    ata_nome_zip = (ata_pdf_ui.get(chave_sel) or {}).get("pdf_nome") or "01_Ata_PNCP.pdf"
+
+                    if (
+                        not esp_atual.strip()
+                        and not trecho_c1
+                        and not ata_bytes_zip
+                        and not arquivos_selecionados
+                    ):
+                        st.warning(
+                            "Informe a especificação da UASG e/ou carregue a Ata (Camada 1) ou a "
+                            "proposta da empresa (Camada 2) antes de analisar.",
+                            icon=":material/warning:",
+                        )
+                    else:
+                        erros_ia_ui.pop(chave_sel, None)
+                        if esp_atual != esp_salva and not arquivada:
+                            repo_cestas.atualizar_verificacao_tecnica(
+                                cid_ativo,
+                                chave_sel,
+                                especificacao_uasg=esp_atual,
+                            )
+                        regras_atuais = carregar_regras_comparacao()
+                        pacote_res = montar_pacote_equivalencia(
+                            item_det,
+                            especificacao_uasg=esp_atual,
+                            regras=regras_atuais,
+                            trecho_ata=trecho_c1,
+                            arquivos_selecionados=arquivos_selecionados,
+                        )
+                        pacote_res["gerado_em"] = datetime.now().strftime("%d/%m/%Y %H:%M")
+                        pacote_res["qtd_arquivos_proposta"] = len(arquivos_selecionados)
+                        zip_bytes = gerar_zip_pacote_equivalencia(
+                            pacote_res["prompt"],
+                            arquivos_selecionados=arquivos_selecionados,
+                            ata_pdf_bytes=ata_bytes_zip,
+                            ata_pdf_nome=ata_nome_zip,
+                        )
+                        pacote_res["zip_bytes"] = zip_bytes
+                        pacotes_ui[chave_sel] = pacote_res
+
+                        if not arquivada:
+                            repo_cestas.salvar_conferencia_item(
+                                cid_ativo,
+                                chave_sel,
+                                ata_trecho=trecho_c1 if trecho_c1 is not None else conf_salva.get("ata_trecho"),
+                                ata_pdf_nome=ata_nome_zip if ata_bytes_zip else conf_salva.get("ata_pdf_nome", ""),
+                                ata_pdf_bytes=ata_bytes_zip if ata_bytes_zip else conf_salva.get("ata_pdf_bytes"),
+                                pacote=pacote_res,
+                                novos_anexos=novos_arquivos_selecionados,
+                            )
+
+                        if clicar_analisar_ia:
+                            with st.spinner(f"Analisando equivalência técnica com {cfg_ia['modelo']}..."):
+                                res_ia = analisar_equivalencia_gemini(
+                                    api_key=cfg_ia["api_key"],
+                                    prompt_texto=pacote_res["prompt"],
+                                    modelo=cfg_ia["modelo"],
+                                    arquivos_selecionados=arquivos_selecionados,
+                                    ata_pdf_bytes=ata_bytes_zip,
+                                    ata_pdf_nome=ata_nome_zip,
+                                    ata_escaneada=bool(ata_bytes_zip and not trecho_c1),
+                                    arquivos_visuais=pacote_res.get("arquivos_visuais") or [],
+                                    forcar_binario_pdfs=forcar_visual_ia,
+                                )
+                            if not res_ia.sucesso:
+                                msg_err = res_ia.erro or "Falha desconhecida ao chamar a API Gemini."
+                                if res_ia.cota_excedida:
+                                    msg_err += (
+                                        " O pacote assistido gratuito logo abaixo já foi salvo e está pronto "
+                                        "para copiar/colar ou baixar em .zip."
+                                    )
+                                erros_ia_ui[chave_sel] = msg_err
+                                if novos_arquivos_selecionados and not arquivada:
+                                    st.session_state[up_ver_key] = up_ver + 1
+                                    prop_ui.pop(chave_sel, None)
+                                    st.rerun()
+                            else:
+                                meta_ia = {
+                                    "modelo_usado": res_ia.modelo_usado,
+                                    "arquivos_enviados_binario": res_ia.arquivos_enviados_binario,
+                                    "avisos": res_ia.avisos,
+                                    "tokens_entrada": res_ia.tokens_entrada,
+                                    "tokens_saida": res_ia.tokens_saida,
+                                    "tempo_segundos": res_ia.tempo_segundos,
+                                    "executada_em": datetime.now().strftime("%d/%m/%Y %H:%M"),
+                                }
+                                pacote_res["analise_ia_meta"] = meta_ia
+                                pacotes_ui[chave_sel] = pacote_res
+                                if not arquivada:
+                                    repo_cestas.atualizar_verificacao_tecnica(
+                                        cid_ativo,
+                                        chave_sel,
+                                        especificacao_uasg=esp_atual,
+                                        status=res_ia.status_sugerido,
+                                        parecer=res_ia.parecer_markdown,
+                                    )
+                                    repo_cestas.salvar_conferencia_item(
+                                        cid_ativo,
+                                        chave_sel,
+                                        pacote=pacote_res,
+                                    )
+                                st.session_state.pop(f"seg_tec_{cid_ativo}_{chave_segura}", None)
+                                st.session_state.pop(f"par_tec_{cid_ativo}_{chave_segura}", None)
+                                if novos_arquivos_selecionados and not arquivada:
+                                    st.session_state[up_ver_key] = up_ver + 1
+                                    prop_ui.pop(chave_sel, None)
+                                tempo_msg = (
+                                    f" em {float(res_ia.tempo_segundos):.1f}s".replace(".", ",")
+                                    if res_ia.tempo_segundos is not None
+                                    else ""
+                                )
+                                st.session_state["msg_conferir"] = (
+                                    f"Análise concluída com **{res_ia.modelo_usado}**{tempo_msg}! "
+                                    f"Situação técnica sugerida: **{res_ia.status_sugerido}**."
+                                )
+                                st.rerun()
+                        elif novos_arquivos_selecionados and not arquivada:
+                            st.session_state[up_ver_key] = up_ver + 1
+                            prop_ui.pop(chave_sel, None)
+                            st.rerun()
+
+                if erros_ia_ui.get(chave_sel):
+                    st.error(erros_ia_ui[chave_sel], icon=":material/error:")
+
+                # Se ainda não está na sessão, restaura o pacote salvo no banco (inclusive .zip)
+                pacote_pronto = pacotes_ui.get(chave_sel)
+                if pacote_pronto is None and isinstance(conf_salva.get("pacote"), dict):
+                    pac_db = dict(conf_salva["pacote"])
+                    if pac_db.get("prompt"):
+                        arqs_para_zip = arquivos_salvos_selecionados or [
+                            ArquivoInspecionado(
+                                id_arquivo=a["id_arquivo"],
+                                nome_exibicao=a["nome_exibicao"],
+                                origem_zip=a["origem_zip"],
+                                extensao=a["extensao"],
+                                tamanho_bytes=a["tamanho_bytes"],
+                                categoria=a["categoria"],
+                                motivo_categoria=a["motivo_categoria"],
+                                selecionado_padrao=True,
+                                conteudo_bytes=a["conteudo_bytes"],
+                                suporta_extracao_texto=a["suporta_extracao_texto"],
+                                aviso=a["aviso"],
+                            )
+                            for a in anexos_salvos_db
+                        ]
+                        pac_db["zip_bytes"] = gerar_zip_pacote_equivalencia(
+                            str(pac_db["prompt"]),
+                            arquivos_selecionados=arqs_para_zip,
+                            ata_pdf_bytes=conf_salva.get("ata_pdf_bytes"),
+                            ata_pdf_nome=conf_salva.get("ata_pdf_nome") or "01_Ata_PNCP.pdf",
+                        )
+                        pacote_pronto = pac_db
+                        pacotes_ui[chave_sel] = pac_db
+
+                if isinstance(pacote_pronto, dict) and pacote_pronto.get("prompt"):
+                    partes_resumo: list[str] = []
+                    if pacote_pronto.get("tem_camada_1"):
+                        partes_resumo.append("Ata PNCP (Camada 1)")
+                    if pacote_pronto.get("tem_camada_2"):
+                        partes_resumo.append(
+                            f"{pacote_pronto.get('qtd_arquivos_proposta', 0)} arquivo(s) da proposta (Camada 2)"
+                        )
+                    fontes_txt = " + ".join(partes_resumo) if partes_resumo else "somente dados resumidos"
+                    gerado_em_txt = (
+                        f" · salvo em {pacote_pronto['gerado_em']}"
+                        if pacote_pronto.get("gerado_em")
+                        else ""
+                    )
+                    st.success(
+                        f"Pacote pronto ({fontes_txt} · {int(pacote_pronto.get('total_caracteres') or len(pacote_pronto['prompt'])):,} caracteres{gerado_em_txt}). "
+                        "Use o ícone de copiar no canto superior direito do bloco abaixo e cole no **Gemini**, "
+                        "**ChatGPT** ou **NotebookLM**.",
+                        icon=":material/check_circle:",
+                    )
+                    for av_p in pacote_pronto.get("avisos") or []:
+                        st.info(av_p, icon=":material/info:")
+
+                    nome_zip_dl = (
+                        f"equivalencia_ata_{re.sub(r'[^0-9A-Za-z]', '_', str(item_det.get('ata') or 'item'))}"
+                        f"_item_{item_det_curto}.zip"
+                    )
+                    st.download_button(
+                        "Baixar pacote limpo (.zip) para NotebookLM / IA",
+                        data=pacote_pronto["zip_bytes"],
+                        file_name=nome_zip_dl,
+                        mime="application/zip",
+                        icon=":material/folder_zip:",
+                        key=f"btn_dl_zip_pacote_{cid_ativo}_{chave_segura}",
+                    )
+                    st.code(
+                        pacote_pronto["prompt"],
+                        language="markdown",
+                        wrap_lines=True,
+                        height=300,
+                    )
+
+                st.divider()
+
+                # 5 · Registrar conclusão técnica na cesta
+                st.markdown("**5 · Registrar resultado técnico na cesta**")
+                status_tec_salvo = str(item_det.get("verificacao_tecnica_status") or "Não verificada")
+                if status_tec_salvo not in STATUS_VERIFICACAO_TECNICA:
+                    status_tec_salvo = "Não verificada"
+                status_tec_sel = st.segmented_control(
+                    "Situação técnica do item",
+                    options=STATUS_VERIFICACAO_TECNICA,
+                    default=status_tec_salvo,
+                    selection_mode="single",
+                    disabled=arquivada,
+                    wrap=True,
+                    key=f"seg_tec_{cid_ativo}_{chave_segura}",
+                )
+                if status_tec_sel == "Não atende":
+                    st.caption(
+                        ":material/info: Este item e o parecer `.docx` continuam salvos na cesta, "
+                        "mas ele sai automaticamente de **4 · Contatar** e do valor ativo em **5 · Acompanhar**."
+                    )
+                parecer_key = f"par_tec_{cid_ativo}_{chave_segura}"
+                if parecer_key not in st.session_state:
+                    st.session_state[parecer_key] = str(item_det.get("verificacao_tecnica_parecer") or "")
+                parecer_atual = st.text_area(
+                    "Parecer técnico / resposta da IA (opcional)",
+                    key=parecer_key,
+                    height=100,
+                    disabled=arquivada,
+                    placeholder="Cole aqui o resumo da análise ou anote pontos para diligência ao fornecedor.",
+                )
+
+                meta_ia_salva = (
+                    (pacote_pronto or {}).get("analise_ia_meta")
+                    if isinstance(pacote_pronto, dict)
+                    else None
+                )
+                if isinstance(meta_ia_salva, dict) and meta_ia_salva.get("modelo_usado"):
+                    partes_meta = [f"IA: **{meta_ia_salva['modelo_usado']}**"]
+                    if meta_ia_salva.get("executada_em"):
+                        partes_meta.append(f"em {meta_ia_salva['executada_em']}")
+                    if meta_ia_salva.get("tempo_segundos") is not None:
+                        try:
+                            tempo_fmt = f"{float(meta_ia_salva['tempo_segundos']):.1f}s".replace(".", ",")
+                            partes_meta.append(f"duração: {tempo_fmt}")
+                        except (TypeError, ValueError):
+                            pass
+                    arqs_bin = meta_ia_salva.get("arquivos_enviados_binario") or []
+                    if arqs_bin:
+                        partes_meta.append(f"{len(arqs_bin)} arquivo(s) lido(s) visualmente")
+                    if meta_ia_salva.get("tokens_entrada") is not None:
+                        partes_meta.append(f"{meta_ia_salva['tokens_entrada']:,} tokens entrada")
+                    if meta_ia_salva.get("tokens_saida") is not None:
+                        partes_meta.append(f"{meta_ia_salva['tokens_saida']:,} tokens saída")
+                    st.caption(" · ".join(partes_meta))
+                    for av_ia in meta_ia_salva.get("avisos") or []:
+                        st.info(av_ia, icon=":material/info:")
+
+                if item_det.get("verificacao_tecnica_atualizada_em"):
+                    st.caption(f"Última atualização técnica: {item_det['verificacao_tecnica_atualizada_em']}")
+
+                if parecer_atual.strip():
+                    with st.expander(
+                        "Visualizar parecer formatado",
+                        icon=":material/visibility:",
+                        key=f"exp_ver_parecer_{cid_ativo}_{chave_segura}",
+                    ):
+                        with st.container(height=340, border=True):
+                            st.markdown(parecer_atual)
+
+                with st.container(horizontal=True):
+                    clicou_salvar_tec = st.button(
+                        "Salvar conferência técnica",
+                        icon=":material/check:",
+                        disabled=arquivada,
+                        key=f"btn_salvar_tec_{cid_ativo}_{chave_segura}",
+                    )
+                    if parecer_atual.strip():
+                        base_nome_par = (
+                            f"parecer_ata_{re.sub(r'[^0-9A-Za-z]', '_', str(item_det.get('ata') or 'item'))}"
+                            f"_item_{item_det_curto}"
+                        )
+                        metadados_docx = {
+                            "ata": item_det.get("ata"),
+                            "item": item_det.get("item"),
+                            "catmat": item_det.get("catmat"),
+                            "pdm_rotulo": item_det.get("pdm_rotulo"),
+                            "descricao": item_det.get("descricao"),
+                            "fornecedor_nome": item_det.get("fornecedor_nome"),
+                            "fornecedor_cnpj": item_det.get("fornecedor_cnpj"),
+                            "orgao_gerenciador": item_det.get("orgao_gerenciador"),
+                            "uasg": item_det.get("uasg"),
+                            "uf": item_det.get("uf"),
+                            "valor_unitario": item_det.get("valor_unitario"),
+                            "verificacao_tecnica_status": status_tec_sel or status_tec_salvo,
+                            "especificacao_uasg": esp_atual,
+                            "analise_ia_meta": meta_ia_salva if isinstance(meta_ia_salva, dict) else None,
+                            "gerado_em": datetime.now().strftime("%d/%m/%Y %H:%M"),
+                        }
+                        st.download_button(
+                            "Baixar parecer (.docx)",
+                            data=_gerar_docx_parecer_cache(
+                                parecer_atual,
+                                json.dumps(metadados_docx, ensure_ascii=False, sort_keys=True, default=str),
+                            ),
+                            file_name=f"{base_nome_par}.docx",
+                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                             icon=":material/description:",
-                            type="tertiary",
+                            key=f"btn_dl_parecer_docx_{cid_ativo}_{chave_segura}",
                         )
-                if arqs_compra:
-                    st.html(
-                        '<div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;'
-                        'font-weight:600;color:#9A9EA4;margin-top:10px;margin-bottom:2px;">'
-                        "Edital / Termo de Referência</div>"
+                        st.download_button(
+                            "Baixar parecer (.md)",
+                            data=parecer_atual.encode("utf-8"),
+                            file_name=f"{base_nome_par}.md",
+                            mime="text/markdown",
+                            icon=":material/download:",
+                            key=f"btn_dl_parecer_{cid_ativo}_{chave_segura}",
+                        )
+
+                if clicou_salvar_tec:
+                    repo_cestas.atualizar_verificacao_tecnica(
+                        cid_ativo,
+                        chave_sel,
+                        especificacao_uasg=esp_atual,
+                        status=status_tec_sel or status_tec_salvo,
+                        parecer=parecer_atual,
                     )
-                    for doc in arqs_compra:
-                        url_doc = url_https_segura(doc.get("url"))
-                        if not url_doc:
-                            continue
-                        titulo_doc = limpar_texto_externo_curto(doc.get("titulo") or "Documento")
-                        data_doc = limpar_texto_externo_curto(
-                            doc.get("data_publicacao") or "", max_len=20
-                        )
-                        pub = f" ({data_doc})" if data_doc else ""
-                        st.link_button(
-                            f"{titulo_doc}{pub}",
-                            url_doc,
-                            icon=":material/description:",
-                            type="tertiary",
-                        )
-                if not arqs_ata and not arqs_compra and not info_docs.get("erros"):
-                    st.caption("Nenhum anexo retornado pelo PNCP para este item.")
+                    info_ata_atual = ata_pdf_ui.get(chave_sel)
+                    pac_atual = pacotes_ui.get(chave_sel)
+                    salvar_kwargs: dict[str, Any] = {
+                        "novos_anexos": novos_arquivos_selecionados,
+                    }
+                    if isinstance(info_ata_atual, dict):
+                        if info_ata_atual.get("trecho_ata") is not None:
+                            salvar_kwargs["ata_trecho"] = info_ata_atual.get("trecho_ata")
+                        if info_ata_atual.get("pdf_bytes"):
+                            salvar_kwargs["ata_pdf_bytes"] = info_ata_atual.get("pdf_bytes")
+                            salvar_kwargs["ata_pdf_nome"] = info_ata_atual.get("pdf_nome") or ""
+                    if isinstance(pac_atual, dict) and pac_atual.get("prompt"):
+                        salvar_kwargs["pacote"] = pac_atual
+
+                    repo_cestas.salvar_conferencia_item(cid_ativo, chave_sel, **salvar_kwargs)
+                    if novos_arquivos_selecionados:
+                        st.session_state[up_ver_key] = up_ver + 1
+                        prop_ui.pop(chave_sel, None)
+
+                    st.session_state["msg_conferir"] = (
+                        f"Conferência técnica salva como **{status_tec_sel or status_tec_salvo}** "
+                        "(incluindo anexos e pacote de comparação)."
+                    )
+                    st.rerun()
 
     _renderizar_barra_navegacao_rodape(
-        etapa_voltar="pesquisar",
-        label_voltar="Voltar para Pesquisar",
+        etapa_voltar="cesta",
+        label_voltar="Voltar para Triagem",
         etapa_avancar="contatar",
-        label_avancar="Continuar para Contatar",
-        key_prefix="nav_cesta",
+        label_avancar=f"Continuar para Contatar ({resumo['itens_aptos']})",
+        key_prefix="nav_conferir",
     )
 
 
 # ------------------------------------------------------------------
-# Tela 3 — Contatar (Quantidades -> Contatos -> Rascunhos de e-mail)
+# Tela 4 — Contatar (Contatos -> Rascunhos de e-mail para itens aptos)
 # ------------------------------------------------------------------
 def _renderizar_tela_contatos_emails(
     *,
@@ -2695,10 +4209,11 @@ def _renderizar_tela_contatos_emails(
     sua_uf: str,
 ) -> None:
     arquivada = bool(cesta_ativa["arquivada"])
+    cid_ativo = int(cesta_ativa["id"])
     _renderizar_cabecalho_etapa(
-        "ETAPA 3 DE 4",
+        "ETAPA 4 DE 5",
         "Contatar fornecedores e gerenciadores",
-        "Defina quantidades, obtenha contatos (Receita Federal) e gere os pedidos de aceite.",
+        "Obtenha contatos (Receita Federal) e gere os pedidos de aceite para os itens aptos.",
         key_suffix="contatar",
     )
 
@@ -2710,124 +4225,149 @@ def _renderizar_tela_contatos_emails(
         )
         _renderizar_barra_navegacao_rodape(
             etapa_voltar="cesta",
-            label_voltar="Voltar para Cesta",
+            label_voltar="Voltar para Triagem",
             key_prefix="nav_contatar_vazia",
         )
         return
 
-    contatos_fornecedores = _carregar_contatos_em_cache(itens_cesta_raw, consultor)
+    itens_aptos, itens_reprovados = separar_itens_aptos_e_reprovados(itens_cesta_raw)
+    if itens_reprovados:
+        st.info(
+            f"**{len(itens_reprovados)}** item(ns) marcado(s) como **Não atende** foram excluídos "
+            "automaticamente desta etapa (não gastam cota de CNPJ nem geram e-mail). "
+            "Os pareceres continuam salvos em **3 · Conferir**.",
+            icon=":material/info:",
+        )
 
-    tab_qtd, tab_cont, tab_rasc = st.tabs(
-        ["1 · Quantidades", "2 · Contatos", "3 · Rascunhos de e-mail"]
+    if not itens_aptos:
+        st.info(
+            "Não há itens aptos para contatar nesta cesta. Revise as decisões em **3 · Conferir** "
+            "ou adicione novas atas em **1 · Pesquisar**.",
+            icon=":material/info:",
+        )
+        _renderizar_barra_navegacao_rodape(
+            etapa_voltar="conferir",
+            label_voltar="Voltar para Conferir",
+            etapa_avancar="acompanhar",
+            label_avancar="Ir para Acompanhar",
+            key_prefix="nav_contatar",
+        )
+        return
+
+    qtd_atende = sum(
+        1
+        for it in itens_aptos
+        if str(it.get("verificacao_tecnica_status") or "Não verificada") == "Atende"
+    )
+    qtd_atende_ressalvas = sum(
+        1
+        for it in itens_aptos
+        if str(it.get("verificacao_tecnica_status") or "Não verificada")
+        in ("Atende", "Ressalvas")
+    )
+    rotulos_filtro_tec = {
+        "todos_aptos": f"Todos os aptos ({len(itens_aptos)})",
+        "atende_ressalvas": f"Atende / Ressalvas ({qtd_atende_ressalvas})",
+        "somente_atende": f"Somente Atende ({qtd_atende})",
+    }
+    filtro_tec_contatar = st.segmented_control(
+        "Filtrar por conferência técnica",
+        options=list(rotulos_filtro_tec.keys()),
+        default="todos_aptos",
+        format_func=lambda k: rotulos_filtro_tec[k],
+        required=True,
+        key=f"filtro_tec_contatar_{cid_ativo}",
     )
 
-    # Aba 1 — Quantidades
-    quantidades_atuais: dict[str, float] = {}
-    with tab_qtd:
-        st.caption(
-            "Edite a coluna **Qtd. desejada**. O sistema compara automaticamente com o limite de 50% "
-            "(art. 86, § 4º) e com o saldo da API."
-        )
-        linhas_qtd: list[dict[str, Any]] = []
-        mapa_chaves_qtd: list[str] = []
-        for item in itens_cesta_raw:
-            chave_i = _chave_item_ui(item)
-            qtd_salva = max(1, int(round(float(item.get("quantidade_desejada") or 1.0))))
-            mapa_chaves_qtd.append(chave_i)
-            quantidades_atuais[chave_i] = float(qtd_salva)
-
-            lim_50 = item.get("limite_50_pct")
-            saldo_api = item.get("saldo_api")
-            if lim_50 is not None and qtd_salva > float(lim_50) + 1e-6:
-                verif = f"Acima de 50% ({formatar_numero_br(float(lim_50))})"
-            elif saldo_api is not None and qtd_salva > float(saldo_api) + 1e-6:
-                verif = f"Acima do saldo ({formatar_numero_br(float(saldo_api))})"
-            elif saldo_api is None:
-                verif = "Saldo a conferir"
-            else:
-                verif = "OK"
-
-            linhas_qtd.append(
-                {
-                    "Ata": str(item.get("ata") or ""),
-                    "Item": str(item.get("item") or ""),
-                    "Descrição": str(item.get("descricao") or "")[:60],
-                    "Fornecedor": str(item.get("fornecedor_nome") or "conferir")[:35],
-                    "Limite 50% (Lei)": float(lim_50) if lim_50 is not None else float("nan"),
-                    "Saldo API": _valor_texto_ou_conferir(saldo_api),
-                    "Qtd. desejada": qtd_salva,
-                    "Verificação": verif,
-                }
-            )
-
-        colunas_desabilitadas = [
-            "Ata",
-            "Item",
-            "Descrição",
-            "Fornecedor",
-            "Limite 50% (Lei)",
-            "Saldo API",
-            "Verificação",
+    if filtro_tec_contatar == "somente_atende":
+        itens_contatar = [
+            it
+            for it in itens_aptos
+            if str(it.get("verificacao_tecnica_status") or "Não verificada") == "Atende"
         ]
-        if arquivada:
-            colunas_desabilitadas.append("Qtd. desejada")
+    elif filtro_tec_contatar == "atende_ressalvas":
+        itens_contatar = [
+            it
+            for it in itens_aptos
+            if str(it.get("verificacao_tecnica_status") or "Não verificada")
+            in ("Atende", "Ressalvas")
+        ]
+    else:
+        itens_contatar = itens_aptos
 
-        df_qtd_editado = st.data_editor(
-            pd.DataFrame(linhas_qtd),
-            hide_index=True,
-            disabled=colunas_desabilitadas,
-            column_config={
-                "Limite 50% (Lei)": st.column_config.NumberColumn(format="%.2f"),
-                "Qtd. desejada": st.column_config.NumberColumn(min_value=1, step=1, format="%d"),
-            },
-            key=f"editor_qtd_cesta_{cesta_ativa['id']}",
-            alt="Tabela de quantidades desejadas por item com verificação do limite legal de 50 por cento e saldo",
+    if not itens_contatar:
+        st.info(
+            "Nenhum item atende ao filtro selecionado acima. Troque o filtro ou conclua a "
+            "conferência técnica em **3 · Conferir**.",
+            icon=":material/info:",
         )
+        _renderizar_barra_navegacao_rodape(
+            etapa_voltar="conferir",
+            label_voltar="Voltar para Conferir",
+            etapa_avancar="acompanhar",
+            label_avancar="Continuar para Acompanhar",
+            key_prefix="nav_contatar",
+        )
+        return
 
-        novas_quantidades: dict[str, float] = {}
-        alertas_qtd: list[str] = []
-        for idx_q, chave_i in enumerate(mapa_chaves_qtd):
-            raw_q = df_qtd_editado.iloc[idx_q]["Qtd. desejada"]
-            try:
-                val_q = max(1.0, float(raw_q))
-            except (TypeError, ValueError):
-                val_q = 1.0
-            novas_quantidades[chave_i] = val_q
+    qtd_sem_conf = sum(
+        1
+        for it in itens_contatar
+        if str(it.get("verificacao_tecnica_status") or "Não verificada")
+        in ("Não verificada", "Conferir")
+    )
+    qtd_excesso_lim = sum(
+        1
+        for it in itens_contatar
+        if (
+            it.get("limite_50_pct") is not None
+            and float(it.get("quantidade_desejada") or 1.0) > float(it["limite_50_pct"]) + 1e-6
+        )
+        or (
+            it.get("saldo_api") is not None
+            and float(it.get("quantidade_desejada") or 1.0) > float(it["saldo_api"]) + 1e-6
+        )
+    )
+    if qtd_sem_conf > 0 or qtd_excesso_lim > 0:
+        avisos_topo: list[str] = []
+        if qtd_sem_conf > 0:
+            avisos_topo.append(
+                f"**{qtd_sem_conf}** item(ns) ainda sem conferência técnica finalizada (etapa **3 · Conferir**)"
+            )
+        if qtd_excesso_lim > 0:
+            avisos_topo.append(
+                f"**{qtd_excesso_lim}** item(ns) com quantidade acima de 50% ou do saldo API (etapa **2 · Triagem**)"
+            )
+        st.warning("Atenção antes de enviar: " + " · ".join(avisos_topo) + ".", icon=":material/warning:")
 
-            item_ref = itens_cesta_raw[idx_q]
-            lim_50 = item_ref.get("limite_50_pct")
-            saldo_api = item_ref.get("saldo_api")
-            if lim_50 is not None and val_q > float(lim_50) + 1e-6:
-                alertas_qtd.append(
-                    f"Ata {item_ref.get('ata')} / Item {item_ref.get('item')}: quantidade "
-                    f"**{formatar_numero_br(val_q)}** ultrapassa o limite de 50% "
-                    f"({formatar_numero_br(float(lim_50))}) — art. 86, § 4º."
-                )
-            if saldo_api is not None and val_q > float(saldo_api) + 1e-6:
-                alertas_qtd.append(
-                    f"Ata {item_ref.get('ata')} / Item {item_ref.get('item')}: quantidade "
-                    f"**{formatar_numero_br(val_q)}** maior que o saldo da API "
-                    f"({formatar_numero_br(float(saldo_api))})."
-                )
+    contatos_fornecedores = _carregar_contatos_em_cache(itens_contatar, consultor)
+    quantidades_atuais = {
+        _chave_item_ui(it): max(1.0, float(it.get("quantidade_desejada") or 1.0))
+        for it in itens_contatar
+    }
 
-        if not arquivada and novas_quantidades != quantidades_atuais:
-            repo_cestas.atualizar_quantidades(int(cesta_ativa["id"]), novas_quantidades)
-            quantidades_atuais = novas_quantidades
+    tab_cont, tab_rasc = st.tabs(
+        ["1 · Contatos", "2 · Rascunhos de e-mail"],
+        key=f"tabs_contatar_{cid_ativo}",
+        on_change="rerun",
+    )
 
-        for alerta_q in alertas_qtd:
-            st.warning(alerta_q, icon=":material/warning:")
-
-    # Aba 2 — Contatos
+    # Aba 1 — Contatos
     with tab_cont:
         cnpjs_unicos: list[str] = []
         vistos_c: set[str] = set()
         contagem_por_cnpj: dict[str, int] = {}
         nome_por_cnpj: dict[str, str] = {}
-        for item in itens_cesta_raw:
+        status_tec_por_cnpj: dict[str, list[str]] = {}
+        for item in itens_contatar:
             c = normalizar_cnpj(item.get("fornecedor_cnpj"))
             if len(c) == 14:
                 contagem_por_cnpj[c] = contagem_por_cnpj.get(c, 0) + 1
                 nome_por_cnpj.setdefault(c, str(item.get("fornecedor_nome") or "conferir"))
+                st_tec_i = str(item.get("verificacao_tecnica_status") or "Não verificada")
+                lista_st = status_tec_por_cnpj.setdefault(c, [])
+                if st_tec_i not in lista_st:
+                    lista_st.append(st_tec_i)
                 if c not in vistos_c:
                     vistos_c.add(c)
                     cnpjs_unicos.append(c)
@@ -2889,6 +4429,7 @@ def _renderizar_tela_contatos_emails(
                 {
                     "Fornecedor": nome_por_cnpj[cnpj],
                     "CNPJ": cnpj,
+                    "Conferência": ", ".join(status_tec_por_cnpj.get(cnpj) or ["Não verificada"]),
                     "E-mail": str(c_info.get("email") if c_info else "não consultado"),
                     "Telefone": str(c_info.get("telefone") if c_info else "—"),
                     "Cidade/UF": str(c_info.get("cidade_uf") if c_info else "—"),
@@ -2905,9 +4446,14 @@ def _renderizar_tela_contatos_emails(
         else:
             st.caption("Nenhum fornecedor com CNPJ válido encontrado nesta cesta.")
 
-    # Aba 3 — Rascunhos de e-mail
+    # Aba 2 — Rascunhos de e-mail
     with tab_rasc:
         modelos = carregar_modelos()
+        qtd_a_cons = sum(
+            1
+            for it in itens_contatar
+            if str(it.get("status_acompanhamento") or "A consultar") == "A consultar"
+        )
         ec1, ec2, ec3 = st.columns([2.2, 1.5, 1], vertical_alignment="bottom")
         with ec1:
             op_forn = "Fornecedor · aceite e proposta"
@@ -2938,13 +4484,37 @@ def _renderizar_tela_contatos_emails(
                 args=(chave_base,),
             )
 
-        if st.session_state.get("msg_email_status"):
-            st.success(st.session_state.pop("msg_email_status"), icon=":material/check_circle:")
-
-        grupos = agrupar_itens_para_email(itens_cesta_raw, tipo=chave_base, agrupar=agrupar_emails)
-        st.caption(
-            f"**{len(grupos)}** rascunho(s) de e-mail para **{len(itens_cesta_raw)}** item(ns) da cesta."
+        so_pendentes_email = st.toggle(
+            f"Apenas 'A consultar' ({qtd_a_cons})",
+            value=False,
+            key=f"chk_so_pendentes_email_{cid_ativo}",
         )
+
+        with st.container(key="contatar_msg_slot"):
+            if st.session_state.get("msg_email_status"):
+                msg_em = st.session_state.pop("msg_email_status")
+                st.success(msg_em, icon=":material/check_circle:")
+                st.toast(msg_em, icon=":material/check_circle:")
+
+        itens_rasc = (
+            [
+                it
+                for it in itens_contatar
+                if str(it.get("status_acompanhamento") or "A consultar") == "A consultar"
+            ]
+            if so_pendentes_email
+            else itens_contatar
+        )
+        grupos = agrupar_itens_para_email(itens_rasc, tipo=chave_base, agrupar=agrupar_emails)
+        if so_pendentes_email and not itens_rasc:
+            st.info(
+                "Todos os itens exibidos já foram marcados como consultados.",
+                icon=":material/check_circle:",
+            )
+        else:
+            st.caption(
+                f"**{len(grupos)}** rascunho(s) de e-mail para **{len(itens_rasc)}** item(ns)."
+            )
 
         for idx_g, grupo in enumerate(grupos):
             itens_g = grupo["itens"]
@@ -3067,8 +4637,8 @@ def _renderizar_tela_contatos_emails(
                     )
 
     _renderizar_barra_navegacao_rodape(
-        etapa_voltar="cesta",
-        label_voltar="Voltar para Cesta",
+        etapa_voltar="conferir",
+        label_voltar="Voltar para Conferir",
         etapa_avancar="acompanhar",
         label_avancar="Continuar para Acompanhar",
         key_prefix="nav_contatar",
@@ -3076,7 +4646,7 @@ def _renderizar_tela_contatos_emails(
 
 
 # ------------------------------------------------------------------
-# Tela 4 — Acompanhar
+# Tela 5 — Acompanhar
 # ------------------------------------------------------------------
 def _renderizar_tela_acompanhar(
     *,
@@ -3094,9 +4664,9 @@ def _renderizar_tela_acompanhar(
     ch1, ch2 = st.columns([3, 1], vertical_alignment="bottom")
     with ch1:
         _renderizar_cabecalho_etapa(
-            "ETAPA 4 DE 4",
+            "ETAPA 5 DE 5",
             "Acompanhar",
-            "Registre o desfecho de cada item. Tudo é salvo automaticamente neste computador.",
+            "Registre o desfecho de cada item apto. Tudo é salvo automaticamente neste computador.",
             key_suffix="acomp",
         )
     with ch2:
@@ -3146,12 +4716,14 @@ def _renderizar_tela_acompanhar(
             expandido=expandir_cancel,
         )
 
-    # Funil de status e valores financeiros
+    itens_aptos, itens_reprovados = separar_itens_aptos_e_reprovados(itens_cesta_raw)
+
+    # Funil de status e valores financeiros (somente itens aptos)
     contagem: dict[str, int] = {s: 0 for s in STATUS_ACOMPANHAMENTO}
     total_cesta = 0.0
     total_aceito = 0.0
     total_empenhado = 0.0
-    for item in itens_cesta_raw:
+    for item in itens_aptos:
         st_item = str(item.get("status_acompanhamento") or "A consultar")
         if st_item not in contagem:
             st_item = "A consultar"
@@ -3173,9 +4745,9 @@ def _renderizar_tela_acompanhar(
         total_empenhado=total_empenhado,
     )
 
-    # Pontos de atenção
+    # Pontos de atenção (somente itens aptos)
     alertas_atencao: list[str] = []
-    for item in itens_cesta_raw:
+    for item in itens_aptos:
         st_item = str(item.get("status_acompanhamento") or "A consultar")
         if st_item not in ("Consultado", "Aceitou", "Empenhado"):
             continue
@@ -3199,7 +4771,7 @@ def _renderizar_tela_acompanhar(
             icon=":material/warning:",
         )
 
-    # Tabela editável com filtro por pills
+    # Tabela editável com filtro por pills (somente itens aptos)
     with st.container(border=True):
         status_filtro_sel = st.pills(
             "Filtrar por status",
@@ -3212,11 +4784,17 @@ def _renderizar_tela_acompanhar(
 
         itens_exib = [
             it
-            for it in itens_cesta_raw
+            for it in itens_aptos
             if str(it.get("status_acompanhamento") or "A consultar") in status_filtro
         ]
 
-        if not itens_exib:
+        if not itens_aptos:
+            st.info(
+                "Todos os itens desta cesta foram reprovados na conferência técnica (**Não atende**). "
+                "Os registros e pareceres permanecem disponíveis logo abaixo e em **3 · Conferir**.",
+                icon=":material/info:",
+            )
+        elif not itens_exib:
             st.info(
                 "Nenhum item corresponde aos status selecionados.",
                 icon=":material/info:",
@@ -3246,6 +4824,7 @@ def _renderizar_tela_acompanhar(
                 linhas_acomp.append(
                     {
                         "Status": st_atual,
+                        "Conferência": str(item.get("verificacao_tecnica_status") or "Não verificada"),
                         "Ata": str(item.get("ata") or ""),
                         "Item": str(item.get("item") or ""),
                         "Descrição": str(item.get("descricao") or "")[:60],
@@ -3268,6 +4847,7 @@ def _renderizar_tela_acompanhar(
                     True
                     if arquivada
                     else [
+                        "Conferência",
                         "Ata",
                         "Item",
                         "Descrição",
@@ -3291,7 +4871,7 @@ def _renderizar_tela_acompanhar(
                     "Observações": st.column_config.TextColumn(width="large"),
                 },
                 key=chave_editor,
-                alt="Tabela de acompanhamento de status, quantidades e observações dos itens da cesta",
+                alt="Tabela de acompanhamento de status, quantidades e observações dos itens aptos da cesta",
             )
 
             if not arquivada:
@@ -3314,6 +4894,44 @@ def _renderizar_tela_acompanhar(
                 if atualizacoes:
                     repo_cestas.atualizar_acompanhamento(int(cesta_ativa["id"]), atualizacoes)
                     st.rerun()
+
+    if itens_reprovados:
+        with st.expander(
+            f"Itens reprovados na conferência técnica — fora do funil ({len(itens_reprovados)})",
+            expanded=False,
+            icon=":material/block:",
+        ):
+            st.caption(
+                "Estes itens foram marcados como **Não atende** e não somam no valor estimado nem "
+                "entram nos e-mails. O parecer completo em `.docx` continua salvo em **3 · Conferir**."
+            )
+            linhas_rep = []
+            for it_r in itens_reprovados:
+                vu_r = it_r.get("valor_unitario")
+                par_r = " ".join(str(it_r.get("verificacao_tecnica_parecer") or "").split())
+                if len(par_r) > 140:
+                    par_r = par_r[:139].rstrip() + "…"
+                linhas_rep.append(
+                    {
+                        "Ata": str(it_r.get("ata") or ""),
+                        "Item": str(it_r.get("item") or ""),
+                        "Descrição": str(it_r.get("descricao") or "")[:60],
+                        "Fornecedor": str(it_r.get("fornecedor_nome") or "conferir")[:30],
+                        "Valor unit. (R$)": float(vu_r) if vu_r is not None else float("nan"),
+                        "Conferência": str(it_r.get("verificacao_tecnica_status") or "Não atende"),
+                        "Atualizado em": str(it_r.get("verificacao_tecnica_atualizada_em") or "—"),
+                        "Parecer (resumo)": par_r or "—",
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(linhas_rep),
+                hide_index=True,
+                column_config={
+                    "Valor unit. (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                    "Parecer (resumo)": st.column_config.TextColumn(width="large"),
+                },
+                alt="Itens reprovados na conferência técnica preservados para justificativa processual",
+            )
 
     # Histórico de fornecedores (todas as cestas)
     historico = repo_cestas.resumo_historico_fornecedores()
@@ -3380,6 +4998,7 @@ def main() -> None:
     catalogo_pdm = CatalogoPDM()
     consultor_contatos = ConsultorContatos(cache=cache)
     repo_cestas = RepositorioCestas()
+    _carregar_contexto_orgao_salvo(repo_cestas, cache)
 
     cestas_resumo = repo_cestas.listar_cestas_com_resumo()
     mapa_cestas = {int(c["id"]): c for c in cestas_resumo}
@@ -3400,7 +5019,7 @@ def main() -> None:
     cestas_arquivadas = [c for c in cestas_resumo if c["arquivada"]]
 
     etapa_atual = str(st.session_state.get("etapa_atual") or "pesquisar")
-    if etapa_atual not in ("pesquisar", "cesta", "contatar", "acompanhar") or (
+    if etapa_atual not in ("pesquisar", "cesta", "conferir", "contatar", "acompanhar") or (
         cesta_ativa is None and etapa_atual != "pesquisar"
     ):
         etapa_atual = "pesquisar"
@@ -3437,7 +5056,7 @@ def main() -> None:
         and st.session_state.get("resultado_busca") is None
     ):
         st.session_state["orgao_onboarding_mostrado"] = True
-        _dialog_orgao(cache)
+        _dialog_orgao(cache, repo_cestas)
 
     # Barra lateral enxuta: Fluxo -> Minhas cestas -> Arquivadas -> Órgão -> Configurações
     with st.sidebar:
@@ -3456,12 +5075,36 @@ def main() -> None:
             for codigo, rotulo, indice, icone in ETAPAS_FLUXO:
                 eh_atual = etapa_atual == codigo
                 desabilitado = cesta_ativa is None and codigo != "pesquisar"
-                help_nav = "Selecione ou crie uma cesta primeiro." if desabilitado else None
-                if codigo == "pesquisar" or cesta_ativa is None:
-                    label_nav = f"{indice} · {rotulo}"
-                else:
+                badge_val: int | None = None
+                help_nav: str | None = (
+                    "Selecione ou crie uma cesta primeiro." if desabilitado else None
+                )
+                if cesta_ativa is not None:
+                    if codigo == "cesta":
+                        badge_val = int(resumo_ativa["total_itens"])
+                        if resumo_ativa["sem_saldo"] > 0:
+                            help_nav = f"{resumo_ativa['sem_saldo']} item(ns) apto(s) sem saldo confirmado."
+                    elif codigo == "conferir":
+                        if resumo_ativa["pendentes_conferencia"] > 0:
+                            badge_val = int(resumo_ativa["pendentes_conferencia"])
+                        partes_h = [f"{resumo_ativa['pendentes_conferencia']} pendente(s)"]
+                        if resumo_ativa["reprovados_tecnicos"] > 0:
+                            partes_h.append(f"{resumo_ativa['reprovados_tecnicos']} não atende(m)")
+                        help_nav = "Conferência técnica (opcional): " + " · ".join(partes_h)
+                    elif codigo == "contatar":
+                        if resumo_ativa["a_consultar"] > 0:
+                            badge_val = int(resumo_ativa["a_consultar"])
+                        help_nav = f"{resumo_ativa['a_consultar']} item(ns) apto(s) a consultar."
+                    elif codigo == "acompanhar":
+                        if resumo_ativa["consultados"] > 0:
+                            badge_val = int(resumo_ativa["consultados"])
+                        help_nav = f"{resumo_ativa['consultados']} aguardando retorno."
+
+                if badge_val is not None:
                     badge_cor = "blue-badge" if eh_atual else "gray-badge"
-                    label_nav = f"{indice} · {rotulo}  :{badge_cor}[{total_cesta}]"
+                    label_nav = f"{indice} · {rotulo}  :{badge_cor}[{badge_val}]"
+                else:
+                    label_nav = f"{indice} · {rotulo}"
 
                 if cesta_ativa is not None and not eh_atual and indice < resumo_ativa["etapa_indice"]:
                     ic_nav = ":material/check_circle:"
@@ -3521,6 +5164,7 @@ def main() -> None:
                     type="tertiary",
                     width="stretch",
                     key=f"sb_cesta_{c['id']}",
+                    help=f"Abrir cesta na etapa {res_c['etapa_rotulo']}",
                     on_click=_ativar_cesta,
                     args=(int(c["id"]), res_c["etapa"]),
                 )
@@ -3599,7 +5243,7 @@ def main() -> None:
                 width="stretch",
                 key="btn_sb_alterar_orgao",
                 on_click=_dialog_orgao,
-                args=(cache,),
+                args=(cache, repo_cestas),
             )
 
         st.button(
@@ -3656,6 +5300,19 @@ def main() -> None:
             pesos=pesos,
             saldo_min=float(st.session_state.get("filtro_saldo_min", 1)),
             sua_uasg=uasg_carona,
+            uf_carona=uf_carona,
+            municipio_ibge_carona=municipio_ibge_carona,
+            nome_municipio_carona=nome_municipio_carona,
+        )
+    elif etapa_atual == "conferir":
+        _renderizar_tela_conferir(
+            repo_cestas=repo_cestas,
+            cesta_ativa=cesta_ativa,
+            itens_cesta_raw=itens_cesta_raw,
+            cache=cache,
+            consultor_contatos=consultor_contatos,
+            pesos=pesos,
+            saldo_min=float(st.session_state.get("filtro_saldo_min", 1)),
             uf_carona=uf_carona,
             municipio_ibge_carona=municipio_ibge_carona,
             nome_municipio_carona=nome_municipio_carona,

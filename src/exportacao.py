@@ -430,6 +430,7 @@ def gerar_excel_cesta(
     ws_acomp = wb.create_sheet(title="Acompanhamento")
     cabs_acomp = [
         "Status",
+        "Conferência técnica",
         "Ata",
         "Item",
         "CATMAT",
@@ -465,9 +466,20 @@ def gerar_excel_cesta(
         "Recusou": 0,
         "Empenhado": 0,
     }
-    cols_texto_acomp = {2, 3, 4, 7, 9}
+    cols_texto_acomp = {
+        cabs_acomp.index(c) + 1 for c in ("Ata", "Item", "CATMAT", "CNPJ fornecedor", "UASG")
+    }
+    col_qtd_acomp = cabs_acomp.index("Qtd. desejada") + 1
+    cols_moeda_acomp = {
+        cabs_acomp.index("Valor unit. (R$)") + 1,
+        cabs_acomp.index("Valor total estimado (R$)") + 1,
+    }
+    qtd_nao_atende = 0
     for row_idx, item in enumerate(itens_cesta, start=2):
         status = str(item.get("status_acompanhamento") or "A consultar")
+        status_tec = str(item.get("verificacao_tecnica_status") or "Não verificada")
+        if status_tec == "Não atende":
+            qtd_nao_atende += 1
         contagem_status[status] = contagem_status.get(status, 0) + 1
         qtd_des = float(item.get("quantidade_desejada") or 1.0)
         vu = item.get("valor_unitario")
@@ -476,6 +488,7 @@ def gerar_excel_cesta(
         dt_fim_txt = dt_fim.strftime("%d/%m/%Y") if dt_fim is not None else "conferir"
         valores_a = [
             status,
+            status_tec,
             str(item.get("ata") or ""),
             str(item.get("item") or ""),
             str(item.get("catmat") or ""),
@@ -496,9 +509,9 @@ def gerar_excel_cesta(
             cell = _escrever_celula(ws_acomp, row=row_idx, column=col_idx, value=val)
             if col_idx in cols_texto_acomp:
                 cell.number_format = "@"
-            elif col_idx == 10 and isinstance(val, (int, float)):
+            elif col_idx == col_qtd_acomp and isinstance(val, (int, float)):
                 cell.number_format = "#,##0.##"
-            elif col_idx in (11, 12) and isinstance(val, (int, float)):
+            elif col_idx in cols_moeda_acomp and isinstance(val, (int, float)):
                 cell.number_format = '"R$ "#,##0.00'
             if fill_linha is not None:
                 cell.fill = fill_linha
@@ -523,6 +536,7 @@ def gerar_excel_cesta(
         ("Sua UASG (carona)", uasg_carona or "(não informada)"),
         ("Sua UF (carona)", uf_carona or "(não informada)"),
         ("Total de itens na cesta", len(itens_cesta)),
+        ("Reprovados na conferência técnica (Não atende)", qtd_nao_atende),
         ("Vigentes", len(vigentes)),
         ("Vigência a iniciar", len(futuros)),
         ("Status — A consultar", contagem_status.get("A consultar", 0)),

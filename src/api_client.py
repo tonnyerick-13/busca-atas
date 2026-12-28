@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -16,7 +17,9 @@ from src.regras import limpar_texto_externo_curto, url_https_segura
 
 BASE_COMPRAS = "https://dadosabertos.compras.gov.br"
 BASE_PNCP = "https://pncp.gov.br/api/pncp/v1"
+BASE_PNCP_CONSULTA = "https://pncp.gov.br/api/consulta/v1"
 MAX_PAGINAS_API = 50
+MAX_BYTES_DOWNLOAD_PNCP = 25 * 1024 * 1024  # 25 MB
 
 TTL_ARP_ITEM = 6 * 3600         # 6 horas
 TTL_ITENS_PDM = 7 * 24 * 3600   # 7 dias
@@ -477,3 +480,122 @@ class ApiClient:
             }, None
         except Exception as exc:
             return None, f"Detalhes do item no PNCP (CNPJ {cnpj}, compra {seq_int}/{ano}, item {item_int}): {exc}"
+
+    def consultar_pncp_compra(
+        self,
+        cnpj: str,
+        ano: str,
+        sequencial: int | str,
+        *,
+        usar_cache: bool = True,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Consulta metadados da compra no PNCP, incluindo linkSistemaOrigem (Compras.gov.br)."""
+        seq_int = int(str(sequencial).lstrip("0") or "0")
+        url = f"{BASE_PNCP_CONSULTA}/orgaos/{cnpj}/compras/{ano}/{seq_int}"
+        chave = _chave_cache(f"pncp_compra/{cnpj}/{ano}/{seq_int}")
+        try:
+            dados = self._get_json(
+                chave,
+                url,
+                ttl=TTL_PNCP_DOCS,
+                timeout_endpoint=15,
+                tentativas_endpoint=2,
+                espera_endpoint=1.0,
+                usar_cache=usar_cache,
+            )
+            if not isinstance(dados, dict):
+                return None, None
+            return {
+                "numero_compra": str(dados.get("numeroCompra") or "").strip(),
+                "ano_compra": dados.get("anoCompra"),
+                "processo": str(dados.get("processo") or "").strip(),
+                "modalidade": limpar_texto_externo_curto(dados.get("modalidadeNome") or "", max_len=80),
+                "objeto": limpar_texto_externo_curto(dados.get("objetoCompra") or "", max_len=400),
+                "sistema_origem": limpar_texto_externo_curto(dados.get("usuarioNome") or "", max_len=80),
+                "link_sistema_origem": url_https_segura(dados.get("linkSistemaOrigem")),
+                "link_processo_eletronico": url_https_segura(dados.get("linkProcessoEletronico")),
+            }, None
+        except Exception as exc:
+            return None, f"Dados da compra no PNCP (CNPJ {cnpj}, compra {seq_int}/{ano}): {exc}"
+
+    @staticmethod
+    def _eh_host_pncp_permitido(url: str) -> bool:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme.lower() == "https" and (host == "pncp.gov.br" or host.endswith(".pncp.gov.br"))
+
+    @staticmethod
+    def _extrair_nome_arquivo_header(content_disposition: str, fallback: str = "documento.pdf") -> str:
+        texto = str(content_disposition or "")
+        match_utf = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)", texto)
+        if match_utf:
+            bruto = unquote(match_utf.group(1)).strip().strip('"')
+        else:
+            match = re.search(r'filename\s*=\s*"?([^";\r\n]+)"?', texto)
+            bruto = match.group(1).strip() if match else ""
+        limpo = re.sub(r"[^A-Za-z0-9._\-\s]", "_", bruto).strip(" .")
+        return limpo or fallback
+
+    def baixar_arquivo_pncp(
+        self,
+        url: str,
+        *,
+        tamanho_max_bytes: int = MAX_BYTES_DOWNLOAD_PNCP,
+    ) -> tuple[bytes | None, str, str | None]:
+        """Baixa um anexo oficial diretamente do PNCP com trava de domínio, HTTPS e tamanho."""
+        url_segura = url_https_segura(url)
+        if not url_segura or not self._eh_host_pncp_permitido(url_segura):
+            return None, "", "URL de download bloqueada: permitido apenas domínio oficial pncp.gov.br via HTTPS."
+
+        sessao = self._sessao()
+        timeout_ef = self._resolver_timeout(30)
+        ultimo_erro: Exception | None = None
+        for tentativa in range(1, self.tentativas + 1):
+            try:
+                with sessao.get(
+                    url_segura,
+                    timeout=timeout_ef,
+                    stream=True,
+                    headers={"Accept": "*/*"},
+                ) as resp:
+                    url_final = str(resp.url)
+                    if not url_final.startswith("https://") or not self._eh_host_pncp_permitido(url_final):
+                        return None, "", "Redirecionamento fora do domínio oficial pncp.gov.br bloqueado."
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        raise RuntimeError(f"HTTP {resp.status_code} temporário ao baixar arquivo do PNCP.")
+                    if resp.status_code >= 400:
+                        return None, "", f"HTTP {resp.status_code} ao baixar arquivo do PNCP."
+
+                    tamanho_hdr = resp.headers.get("Content-Length")
+                    if tamanho_hdr and tamanho_hdr.isdigit() and int(tamanho_hdr) > tamanho_max_bytes:
+                        return (
+                            None,
+                            "",
+                            f"Arquivo excede o limite de segurança ({tamanho_max_bytes // (1024 * 1024)} MB).",
+                        )
+
+                    blocos: list[bytes] = []
+                    acumulado = 0
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        acumulado += len(chunk)
+                        if acumulado > tamanho_max_bytes:
+                            return (
+                                None,
+                                "",
+                                f"Arquivo excede o limite de segurança ({tamanho_max_bytes // (1024 * 1024)} MB).",
+                            )
+                        blocos.append(chunk)
+
+                    nome = self._extrair_nome_arquivo_header(
+                        resp.headers.get("Content-Disposition", ""),
+                        fallback="documento_pncp.pdf",
+                    )
+                    return b"".join(blocos), nome, None
+            except Exception as exc:
+                ultimo_erro = exc
+                if tentativa < self.tentativas:
+                    time.sleep(self.espera_base * tentativa)
+
+        return None, "", f"Falha ao baixar arquivo do PNCP: {ultimo_erro}"

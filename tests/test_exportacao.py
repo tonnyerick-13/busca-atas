@@ -141,10 +141,17 @@ def test_gerar_excel_cesta():
         "codigo_pncp_ata": "42414284000102-1-000202/2025-000003",
         "quantidade_desejada": 3.0,
         "status_acompanhamento": "Aceitou",
+        "verificacao_tecnica_status": "Atende",
         "observacoes_acompanhamento": "Fornecedor confirmou entrega em 15 dias",
         "data_status_atualizado": "24/12/2026 19:20",
     }
-    conteudo = gerar_excel_cesta("Mobiliário Teste", [item_vig], uf_carona="RJ", uasg_carona="153167")
+    item_rep = dict(
+        item_vig,
+        item="00040",
+        verificacao_tecnica_status="Não atende",
+        status_acompanhamento="A consultar",
+    )
+    conteudo = gerar_excel_cesta("Mobiliário Teste", [item_vig, item_rep], uf_carona="RJ", uasg_carona="153167")
     wb = load_workbook(BytesIO(conteudo))
     assert "Resultados" in wb.sheetnames
     assert "Acompanhamento" in wb.sheetnames
@@ -152,6 +159,8 @@ def test_gerar_excel_cesta():
     ws_ac = wb["Acompanhamento"]
     cabs = [ws_ac.cell(row=1, column=c).value for c in range(1, ws_ac.max_column + 1)]
     assert ws_ac.cell(row=2, column=cabs.index("Status") + 1).value == "Aceitou"
+    assert ws_ac.cell(row=2, column=cabs.index("Conferência técnica") + 1).value == "Atende"
+    assert ws_ac.cell(row=3, column=cabs.index("Conferência técnica") + 1).value == "Não atende"
     assert ws_ac.cell(row=2, column=cabs.index("Qtd. desejada") + 1).value == 3.0
     assert ws_ac.cell(row=2, column=cabs.index("Valor total estimado (R$)") + 1).value == 2913.0
     assert ws_ac.cell(row=2, column=cabs.index("CNPJ fornecedor") + 1).value == "00394502000144"
@@ -160,3 +169,6 @@ def test_gerar_excel_cesta():
     ws_r = wb["Resumo e Avisos"]
     vals = [ws_r.cell(row=r, column=2).value for r in range(1, ws_r.max_row + 1)]
     assert "Mobiliário Teste" in vals
+    labels_r = [ws_r.cell(row=r, column=1).value for r in range(1, ws_r.max_row + 1)]
+    idx_rep = labels_r.index("Reprovados na conferência técnica (Não atende)") + 1
+    assert ws_r.cell(row=idx_rep, column=2).value == 1
