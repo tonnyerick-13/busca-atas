@@ -8,7 +8,16 @@ Aplicação local e **100% gratuita** feita para ajudar órgãos federais (como 
 
 ## Como abrir e fechar o sistema
 
-### Abrir (Windows)
+### Abrir no Windows — Versão Portátil (recomendado · sem instalar Python)
+Ideal para quem quer **apenas usar** o Busca Atas (inclusive em computadores de órgãos públicos sem permissão de administrador):
+1. Acesse a aba **Releases** deste repositório no GitHub e baixe o arquivo **`BuscaAtas-Windows-Portatil-vX.Y.Z.zip`** mais recente.
+2. Clique com o botão direito no ZIP → **Extrair tudo** para uma pasta (ex.: Documentos ou um pendrive). **Não** abra direto de dentro do ZIP sem extrair.
+3. Abra a pasta extraída (`BuscaAtas`) e dê um **clique duplo em `Abrir Busca Atas.bat`**.
+   * Se o Windows exibir a tela azul do **SmartScreen**, clique em *Mais informações* → *Executar assim mesmo*.
+   * O navegador abrirá automaticamente em `http://localhost:8501`.
+   * **Para atualizar de uma versão anterior:** basta copiar **`data\cestas.db`** e a pasta **`config\`** da pasta antiga para a pasta nova (as instruções curtas também estão no arquivo `LEIA-ME-PORTATIL.txt` dentro do ZIP).
+
+### Abrir no Windows — Pelo código-fonte (`iniciar.bat`)
 1. Abra a pasta do projeto no Explorador de Arquivos.
 2. Dê um **clique duplo em `iniciar.bat`**.
    * **Na primeira execução** (ou quando `requirements.txt` for atualizado), o script mostra o que será feito e pede sua confirmação (**`S`** para instalar ou **`N`** para cancelar sem alterar nada).
@@ -166,6 +175,7 @@ python -m venv .venv
 
 * **Apareceu `BUSCA INCOMPLETA` ou vários campos `conferir`:** normalmente é instabilidade temporária nas APIs do governo (`dadosabertos.compras.gov.br` ou `pncp.gov.br`). Aguarde alguns instantes e clique para reconsultar os itens dentro da etapa **`2 · Triagem`**.
 * **A consulta de contato (CNPJ) parou ou pediu para esperar:** é o limite gratuito do serviço `publica.cnpj.ws` (3 consultas novas a cada ~65 segundos). O sistema mostra o tempo restante e reaproveita o que já está em cache por 30 dias.
+* **Erro com comandos cortados ao abrir `iniciar.bat` (ex.: `'Caminho'`, `'xist'`, `'et'` não reconhecido):** acontece quando o `iniciar.bat` foi baixado de um ZIP antigo com quebras de linha no padrão Linux (`LF`). Baixe a versão atualizada do repositório (que já inclui `.gitattributes` para preservar o formato Windows `CRLF`) ou, na pasta atual, abra o PowerShell e rode `python scripts\setup_inicial.py` seguido de `.\.venv\Scripts\streamlit.exe run app.py --server.address 127.0.0.1`.
 * **O navegador não abriu ao clicar em `iniciar.bat`:** copie o endereço `http://localhost:8501` exibido na janela preta e cole no navegador. Se aparecer aviso de porta em uso, feche outra janela do `iniciar.bat` que já esteja aberta.
 * **Resultados parecem desatualizados:** abra **`Configurações`** na barra lateral e ative **`Ignorar cache na próxima busca`** (ou clique em **`Limpar`** no item *Cache de consultas*).
 
@@ -175,6 +185,10 @@ python -m venv .venv
 
 ```text
 busca-atas/
+├── .gitattributes              # Garante formato Windows (CRLF) no iniciar.bat ao baixar o ZIP do GitHub
+├── .github/
+│   └── workflows/
+│       └── release-portatil-windows.yml  # Gera e publica o ZIP portátil Windows em Releases
 ├── .streamlit/
 │   └── config.toml             # Tema visual nativo e trava de acesso local (127.0.0.1)
 ├── app.py                      # Interface principal (Streamlit)
@@ -199,8 +213,9 @@ busca-atas/
 │   ├── modelos_email.py        # Modelos editáveis e agrupamento de e-mails
 │   ├── parecer_docx.py         # Exportação formatada do parecer técnico em Word (.docx)
 │   └── regras.py               # Regras da Lei 14.133/2021, filtros e ranking
-├── scripts/                    # Scripts auxiliares (setup S/N, carga, testes e segurança)
+├── scripts/                    # Scripts auxiliares (setup S/N, portátil, carga, testes e segurança)
 │   ├── avaliacao_seguranca.py  # Auditoria gratuita de segurança pré-publicação no GitHub
+│   ├── gerar_pacote_portatil.py # Monta, testa e audita o ZIP portátil Windows (Python 3.12 embutido)
 │   ├── setup_inicial.py        # Instalador guiado (apenas stdlib, confirmação S/N)
 │   └── preparar_dados_fase2.py # Download de municípios IBGE e catálogo PDM
 ├── data/                       # Base IBGE, catálogo PDM e banco de cestas

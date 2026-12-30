@@ -117,3 +117,19 @@ def test_executar_setup_falha_no_pdm_nao_aborta_instalacao(tmp_path: Path):
     assert rc == si.CODIGO_PRONTO
     assert any("[AVISO]" in m for m in mensagens)
     assert si.ambiente_esta_pronto(proj) is True
+
+
+def test_scripts_inicio_e_gitattributes_preservam_quebras_de_linha():
+    bat_raw = (si.ROOT_DIR / "iniciar.bat").read_bytes()
+    assert not bat_raw.startswith(b"\xef\xbb\xbf"), "iniciar.bat nao deve ter BOM UTF-8"
+    assert b"\r\n" in bat_raw, "iniciar.bat deve usar quebras de linha CRLF"
+    assert b"\n" not in bat_raw.replace(b"\r\n", b""), "iniciar.bat nao pode ter LF isolado"
+    bat_raw.decode("ascii")
+
+    sh_raw = (si.ROOT_DIR / "iniciar.sh").read_bytes()
+    assert not sh_raw.startswith(b"\xef\xbb\xbf"), "iniciar.sh nao deve ter BOM UTF-8"
+    assert b"\r\n" not in sh_raw, "iniciar.sh deve usar apenas quebras de linha LF"
+
+    gitattrs = (si.ROOT_DIR / ".gitattributes").read_text(encoding="utf-8")
+    assert "*.bat -text" in gitattrs
+    assert "*.sh text eol=lf" in gitattrs

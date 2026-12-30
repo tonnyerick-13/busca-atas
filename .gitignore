@@ -34,3 +34,7 @@ Thumbs.db
 *.bak
 .vscode/
 .idea/
+
+# Pacotes portateis gerados localmente
+dist/
+build_portatil/

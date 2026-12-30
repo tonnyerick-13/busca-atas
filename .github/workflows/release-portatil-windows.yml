@@ -1,0 +1,90 @@
+name: Gerar Pacote Portatil Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      versao:
+        description: "Versao do release (ex.: v1.0.0)"
+        required: true
+        default: "v1.0.0"
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-e-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Definir e validar versao do release
+        id: versao
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ inputs.versao }}".Trim()
+          } else {
+            $v = "${{ github.ref_name }}".Trim()
+          }
+          if ($v -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+            throw "Versao invalida: '$v'. Use o formato v1.0.0 (ou v1.0.0-beta.1)."
+          }
+          "valor=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Versao validada: $v"
+
+      - name: Checkout do repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Instalar dependencias do projeto
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Executar testes automatizados
+        run: python -m pytest -v
+
+      - name: Executar avaliacao de seguranca
+        run: python scripts/avaliacao_seguranca.py
+
+      - name: Preparar base IBGE e catalogo PDM limpos
+        run: |
+          python scripts/preparar_dados_fase2.py
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Sincronizacao do catalogo PDM incompleta (instabilidade externa). O pacote sera gerado normalmente."
+          }
+          if (-not (Test-Path "data/municipios_ibge.csv")) {
+            throw "Arquivo obrigatorio data/municipios_ibge.csv nao encontrado."
+          }
+
+      - name: Gerar e auditar pacote portatil Windows
+        env:
+          RELEASE_VERSION: ${{ steps.versao.outputs.valor }}
+        run: |
+          python scripts/gerar_pacote_portatil.py --versao $env:RELEASE_VERSION --saida dist --gerar-notas-release
+
+      - name: Publicar no GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.versao.outputs.valor }}
+        run: |
+          $zip = "dist/BuscaAtas-Windows-Portatil-$env:RELEASE_VERSION.zip"
+          $sums = "dist/SHA256SUMS.txt"
+          $notes = "dist/RELEASE_NOTES.md"
+
+          gh release view $env:RELEASE_VERSION > $null 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_VERSION $zip $sums --clobber
+            gh release edit $env:RELEASE_VERSION --title "Busca Atas $env:RELEASE_VERSION (Windows Portátil)" --notes-file $notes
+          } else {
+            gh release create $env:RELEASE_VERSION $zip $sums --title "Busca Atas $env:RELEASE_VERSION (Windows Portátil)" --notes-file $notes
+          }

@@ -67,7 +67,7 @@ if "%SETUP_RC%"=="2" (
 )
 if not "%SETUP_RC%"=="0" (
     echo.
-    echo [ERRO] A configuração inicial não foi concluída.
+    echo [ERRO] A configuracao inicial nao foi concluida.
     pause
     exit /b 1
 )

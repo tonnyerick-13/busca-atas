@@ -1,0 +1,6 @@
+# Garante CRLF armazenado no repositorio e no "Download ZIP" do GitHub para scripts Windows
+*.bat -text
+*.cmd -text
+
+# Garante LF para scripts Linux/macOS
+*.sh text eol=lf
